@@ -1,0 +1,7 @@
+[
+  {"api":"v1", "t":4096, "h":2816, "k":8, "d":8, "n":8, "expand":0},
+  {"api":"v2", "t":4096, "h":2816, "k":8, "d":8, "n":8, "expand":0},
+  {"api":"v2", "t":4096, "h":2816, "k":8, "d":8, "n":32, "expand":0, "operations":["fresh","fresh_w"]},
+  {"api":"v2", "t":8192, "h":6144, "k":8, "d":32, "n":32, "expand":1},
+  {"api":"v2", "t":129, "h":2816, "k":2, "d":8, "n":32, "expand":1, "route":"opposite", "operations":[], "stress":8}
+]
