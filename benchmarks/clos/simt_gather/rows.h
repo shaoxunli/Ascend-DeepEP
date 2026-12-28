@@ -17,17 +17,21 @@ __simt_callee__ inline void Rows(const __gm__ uint32_t* src, __gm__ uint32_t* ds
     const __gm__ int32_t* ids, uint32_t count, uint32_t tokens, uint32_t cols,
     uint64_t token_stride, uint64_t scale_stride)
 {
-    if constexpr (V == Flat) {
-        const uint32_t pairs = cols / 2;
-        for (uint32_t i = threadIdx.x; i < count * pairs; i += kThreads) {
-            const uint32_t row = i / pairs;
+    if constexpr (V == Flat || V == FlatScalar) {
+        const uint32_t units = V == Flat ? cols / 2 : cols;
+        for (uint32_t i = threadIdx.x; i < count * units; i += kThreads) {
+            const uint32_t row = i / units;
             const uint32_t token = uint32_t(ids[row]);
             if (token >= tokens) {
                 __asc_simt_vf::__trap();
                 return;
             }
-            reinterpret_cast<__gm__ uint2*>(dst)[i] =
-                reinterpret_cast<const __gm__ uint2*>(src)[token * (token_stride / 2) + i % pairs];
+            const uint32_t col = i % units;
+            if constexpr (V == FlatScalar)
+                dst[i] = src[uint64_t(token) * token_stride + uint64_t(col) * scale_stride];
+            else
+                reinterpret_cast<__gm__ uint2*>(dst)[i] =
+                    reinterpret_cast<const __gm__ uint2*>(src)[token * (token_stride / 2) + col];
         }
     } else {
         constexpr uint32_t words = V == Scalar16 ? 1U : V == Quad ? 4U : 2U;

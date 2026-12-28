@@ -12,7 +12,9 @@ from route_workloads import generate  # noqa: E402
 
 CHANNELS = 32
 GUARD = 32
-VARIANTS = ("A_original", "B_scalar16", "C_uint2_32", "D_uint2_16", "E_flat_uint2", "F_uint4", "G_shuffle")
+VARIANTS = (
+    "A_original", "B_scalar16", "C_uint2_32", "D_uint2_16", "E_flat_uint2", "F_uint4", "G_shuffle", "H_flat_scalar",
+)
 PATHS = ("direct", "self", "helper", "sender")
 # Snapshot of the FP8 dispatch P/W profiles at ae5af94 for the shapes exercised below.
 PROFILES = {
@@ -61,10 +63,30 @@ class Case:
         return min(1024, self.ep * 32) if self.ep > 1 else 0
 
     def implementation(self, variant):
-        width = (1, 1, 2, 2, 2, 4, 2)[variant]
+        width = (1, 1, 2, 2, 2, 4, 2, 1)[variant]
         if width > 1 and (self.layout != "row" or self.cols % width):
             return 0
         return variant
+
+
+def routed_cases(ep, aiv, hidden, slots, layout="row"):
+    case = Case(16384 if ep >= 256 else 4096, hidden, aiv, "top8", ep, "self", layout, slots)
+    yield case
+    p, w, _ = case.profile
+    helpers = aiv - ((ep - 2) // p + 1) * w
+    yield replace(case, path="helper" if helpers else "sender")
+
+
+def scalar_cases(slots):
+    # Isolate one restriction at a time. Odd widths use ordinary contiguous rows.
+    views = (("column", 2816), ("column", 7168), ("row", 2944), ("row", 7040), ("offset", 2816), ("offset", 7168))
+    for aiv in (8, 32):
+        for tokens in (4096, 16384):
+            for layout, hidden in views:
+                yield Case(tokens, hidden, aiv, "random", layout=layout, slots=slots)
+        for ep in PROFILES:
+            for layout, hidden in views:
+                yield from routed_cases(ep, aiv, hidden, slots, layout)
 
 
 def matrix(suite, cache):
@@ -73,6 +95,9 @@ def matrix(suite, cache):
         yield Case(131, 2816, 8, "random", layout=layout)
     yield Case(131, 2944, 8, "sorted")  # 23 words
     for slots in {"both": (1, 4), "fixed": (1,), "rotate": (4,)}[cache]:
+        if suite == "scalar":
+            yield from scalar_cases(slots)
+            continue
         if suite == "smoke":
             yield Case(4096, 2816, 1, "random", slots=slots)
             yield Case(4096, 7168, 8, "sorted", slots=slots)
@@ -93,11 +118,7 @@ def matrix(suite, cache):
             route_hidden = (2816, 6144, 7168) if full else (2816, 7168)
         for ep, aiv in shapes:
             for h in route_hidden:
-                case = Case(16384 if ep >= 256 else 4096, h, aiv, "top8", ep, "self", slots=slots)
-                yield case
-                p, w, _ = case.profile
-                helpers = aiv - ((ep - 2) // p + 1) * w
-                yield replace(case, path="helper" if helpers else "sender")
+                yield from routed_cases(ep, aiv, h, slots)
 
 
 @lru_cache(maxsize=1)

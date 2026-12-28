@@ -23,7 +23,7 @@ ROOT = HERE.parents[2]
 def options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0, help="logical NPU device id")
-    parser.add_argument("--suite", choices=("smoke", "quick", "full"), default="quick")
+    parser.add_argument("--suite", choices=("smoke", "quick", "full", "scalar"), default="quick")
     parser.add_argument("--cache", choices=("both", "fixed", "rotate"), default="both")
     parser.add_argument("--warmup", type=int)
     parser.add_argument("--iterations", type=int)
@@ -87,6 +87,9 @@ def measure(lib, args, case, buffers, variant):
         **asdict(case),
         experts=case.experts,
         scale_cols=case.cols,
+        src_offset_bytes=cfg[7] * 4,
+        token_stride=cfg[8],
+        scale_stride=cfg[9],
         active_aiv=cfg[1],
         rows=rows,
         variant=VARIANTS[variant],
@@ -108,7 +111,7 @@ def measure(lib, args, case, buffers, variant):
     return record, launch, ticks
 
 
-def run(lib, args, cases, records):
+def run(lib, args, cases, variants, records):
     samples = args.output / "samples.csv"
     with samples.open("w", newline="") as raw, (args.output / "summary.csv").open("w", newline="") as table:
         writer = csv.writer(raw)
@@ -117,20 +120,26 @@ def run(lib, args, cases, records):
         for i, case in enumerate(cases, 1):
             buffers = prepare(case, args.seed)
             group = []
-            for variant in range(len(VARIANTS)):
+            # Counterbalance the two scalar kernels. Keep the report in A, H order.
+            reverse = args.suite == "scalar" and (i // 2 + args.seed) % 2
+            order = variants[::-1] if reverse else variants
+            for position, variant in enumerate(order, 1):
                 rec, launch, ticks = measure(lib, args, case, buffers, variant)
-                rec = dict(case=i, **rec)
+                rec = dict(case=i, position=position, **rec)
                 writer.writerows(
                     (i, rec["variant"], rec["effective"], j, us, cycles)
                     for j, (us, cycles) in enumerate(zip(launch, ticks))
                 )
                 if not rec["bitwise_passed"]:
                     print(f"FAIL {case} {rec['variant']} {rec['mismatches']} words {rec['first_error']}", flush=True)
-                elif not rec["precision_only"] and (not group or group[0]["bitwise_passed"]):
-                    base = group[0] if group else rec
+                group.append(rec)
+            if reverse:
+                group.reverse()
+            base = group[0]
+            for rec in group:
+                if rec["bitwise_passed"] and not rec["precision_only"] and base["bitwise_passed"]:
                     rec["speedup"] = base["kernel_us_p50"] / rec["kernel_us_p50"]
                     rec["gather_speedup"] = base["gather_cycles_p50"] / rec["gather_cycles_p50"]
-                group.append(rec)
                 records.append(rec)
                 if summary is None:
                     summary = csv.DictWriter(table, fieldnames=list(rec))
@@ -147,7 +156,7 @@ def run(lib, args, cases, records):
             del buffers
 
 
-def write_report(args, records, total, error):
+def write_report(args, records, variants, total, error):
     failed = sum(not r["bitwise_passed"] for r in records)
     passed = not error and not failed and len(records) == total
     sha = "unknown"
@@ -184,7 +193,8 @@ def write_report(args, records, total, error):
     ]
     if error:
         lines[2:2] = ["运行中断，详见 report.json 或 build.log。", ""]
-    for name in VARIANTS:
+    names = [VARIANTS[v] for v in variants]
+    for name in names:
         for slots in (1, 4):
             valid = [r for r in records if r["variant"] == name and r["slots"] == slots and r["speedup"]]
             if not valid:
@@ -195,20 +205,41 @@ def write_report(args, records, total, error):
                 f"|{name}|{'固定' if slots == 1 else '轮换'}|{len(valid)}|{np.median(times):.3f}×|"
                 f"{min(times):.3f}×|{np.median(ticks):.3f}×|{min(ticks):.3f}×|"
             )
+    if args.suite == "scalar":
+        lines.extend([
+            "",
+            "## H 相对 A 的分场景加速比",
+            "",
+            "汇总本次选中的地址模式。低于 1× 表示变慢，远端打包包括 Helper 和 Sender。",
+            "",
+            "|输入|路径|有效组|H 更快|Kernel P50 中位|最小|Gather 中位|",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ])
+        for layout, title in (("column", "列连续"), ("row", "奇数列"), ("offset", "源偏移 4 B")):
+            for stage, paths in (("基础", ("direct",)), ("本卡", ("self",)), ("远端打包", ("helper", "sender"))):
+                rows = [r for r in records if r["variant"] == "H_flat_scalar" and r["layout"] == layout
+                        and r["path"] in paths and r["speedup"]]
+                if rows:
+                    times = [r["speedup"] for r in rows]
+                    cycles = [r["gather_speedup"] for r in rows]
+                    lines.append(
+                        f"|{title}|{stage}|{len(rows)}|{sum(x > 1 for x in times)}|"
+                        f"{np.median(times):.3f}×|{min(times):.3f}×|{np.median(cycles):.3f}×|"
+                    )
     lines.extend(
         [
             "",
             "## 逐组结果",
             "",
-            "A 列为归一化前的 Kernel P50 耗时，每轮单位为 µs。B 至 G 为 Kernel 加速比。"
+            "A 列为归一化前的 Kernel P50 耗时，每轮单位为 µs。其余方案列为 Kernel 加速比。"
             "边界组只显示精度。详细耗时、读写带宽、回退路径和错误位置见 [summary.csv](summary.csv)。",
             "",
-            "|组|路径|EP|T|H|预算/实际核数|槽|A|B|C|D|E|F|G|",
-            "|---|" + "---:|" * 13,
+            "|组|路径 / 布局|EP|T|Hidden|预算/实际核数|槽|" + "|".join(name[0] for name in names) + "|",
+            "|---|---|" + "---:|" * (5 + len(names)),
         ]
     )
-    for i in range(0, len(records), len(VARIANTS)):
-        group = records[i : i + len(VARIANTS)]
+    for i in range(0, len(records), len(names)):
+        group = records[i : i + len(names)]
         a = group[0]
         cells = []
         for r in group:
@@ -222,7 +253,7 @@ def write_report(args, records, total, error):
                 cells.append(f"{r['kernel_us_p50']:.3f}")
             else:
                 cells.append(f"{r['speedup']:.3f}×" if r["speedup"] else "—")
-        label = a["path"] if a["ep"] > 1 else a["pattern"] + " / " + a["layout"]
+        label = (a["path"] if a["ep"] > 1 else a["pattern"]) + " / " + a["layout"]
         lines.append(
             f"|{a['case']}|{label}|{a['ep']}|{a['tokens']}|{a['hidden']}|"
             f"{a['aiv']}/{a['active_aiv']}|{a['slots']}|" + "|".join(cells) + "|"
@@ -234,6 +265,7 @@ def write_report(args, records, total, error):
 def main():
     args = options()
     cases = list(matrix(args.suite, args.cache))
+    variants = (0, VARIANTS.index("H_flat_scalar")) if args.suite == "scalar" else tuple(range(len(VARIANTS)))
     args.output.mkdir(parents=True, exist_ok=False)
     print(f"Results: {args.output}", flush=True)
     records, error = [], ""
@@ -242,14 +274,14 @@ def main():
         if lib.bench_open(args.device):
             raise RuntimeError(f"cannot initialize NPU {args.device}")
         try:
-            run(lib, args, cases, records)
+            run(lib, args, cases, variants, records)
         finally:
             if lib.bench_close(args.device):
                 raise RuntimeError("ACL cleanup failed")
     except (Exception, KeyboardInterrupt) as exc:
         error = repr(exc)
         print(error, file=sys.stderr)
-    passed = write_report(args, records, len(cases) * len(VARIANTS), error)
+    passed = write_report(args, records, variants, len(cases) * len(variants), error)
     print("PASS" if passed else "FAIL", args.output / "summary.md")
     return 0 if passed else 1
 

@@ -3,7 +3,7 @@
 
 namespace scale_bench {
 enum Path : uint32_t { Direct, Self, Helper, Sender };
-enum Variant : uint32_t { Original, Scalar16, Pair32, Pair16, Flat, Quad, Shuffle };
+enum Variant : uint32_t { Original, Scalar16, Pair32, Pair16, Flat, Quad, Shuffle, FlatScalar };
 constexpr uint32_t kChannels = 32;
 constexpr uint32_t kGuard = 32;  // words
 constexpr uint32_t kCoreWords = 16;  // one 128-byte line per AIV

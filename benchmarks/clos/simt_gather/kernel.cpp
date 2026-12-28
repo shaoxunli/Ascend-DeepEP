@@ -11,7 +11,7 @@ constexpr uint32_t kPrefixBytes = schedule::kMaxRankPeers * kChannels * sizeof(i
 constexpr uint32_t kTraceOffset = kPrefixBytes + schedule::kMaxRankPeers * 2 * sizeof(uint32_t);
 constexpr uint32_t kUbBytes = kTraceOffset + 32;
 
-// A uses the production VFs directly, with exactly the same arguments as B through G.
+// A uses the production VFs directly, with exactly the same arguments as the candidates.
 #define CALL_GATHER(original, candidate, ...)                                                   \
     do {                                                                                         \
         if constexpr (V == Original) {                                                           \
@@ -125,6 +125,7 @@ DEFINE_GATHER(Pair16)
 DEFINE_GATHER(Flat)
 DEFINE_GATHER(Quad)
 DEFINE_GATHER(Shuffle)
+DEFINE_GATHER(FlatScalar)
 
 extern "C" void launch_gather(void* stream, scale_bench::Tiling t, uint8_t* src, uint8_t* dst,
                               uint8_t* plan, uint8_t* prefixes, uint8_t* ticks)
@@ -139,6 +140,7 @@ extern "C" void launch_gather(void* stream, scale_bench::Tiling t, uint8_t* src,
         LAUNCH(Flat);
         LAUNCH(Quad);
         LAUNCH(Shuffle);
+        LAUNCH(FlatScalar);
     }
 #undef LAUNCH
 }

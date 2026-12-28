@@ -1,6 +1,6 @@
 # Ascend 950 单卡 SIMT Scale Gather
 
-在一张 Ascend 950DT 上对比 FP8 Dispatch 的 **32 位 Scale 行收集**。A 组直接调用 [Ascend/DeepEP PR #14](https://github.com/Ascend/DeepEP/pull/14) 在 [ae5af94](https://github.com/shaoxunli/Ascend-DeepEP/commit/ae5af9456ee1477c14a70ff9baeadd5d6162d937) 的 [三个原始 VF](../../../csrc/direct/kernels/dispatch/dispatch_scale_pack.h)，B 至 G 使用相同的索引、分核、输入及输出格式。
+在一张 Ascend 950DT 上对比 FP8 Dispatch 的 **32 位 Scale 行收集**。A 组直接调用 [Ascend/DeepEP PR #14](https://github.com/Ascend/DeepEP/pull/14) 在 [ae5af94](https://github.com/shaoxunli/Ascend-DeepEP/commit/ae5af9456ee1477c14a70ff9baeadd5d6162d937) 的 [三个原始 VF](../../../csrc/direct/kernels/dispatch/dispatch_scale_pack.h)，B 至 H 使用相同的索引、分核、输入及输出格式。
 
 ### 一键执行
 
@@ -18,15 +18,19 @@ bash benchmarks/clos/simt_gather/run.sh --device 0
 
 | 测试集 | 配置数 × 方案数 | 默认预热 / 采样 | 覆盖范围 |
 | --- | ---: | ---: | --- |
-| `--suite smoke` | 16 × 7 | 2 / 5 | 快速检查编译、四条路径、双 worker 和回退 |
-| `--suite quick`（默认） | 88 × 7 | 10 / 100 | H2816、7168，含 EP4 至 EP512 |
-| `--suite full` | 400 × 7 | 10 / 100 | 扩大基础矩阵，路由模式覆盖每个 EP 的 8、32 核及三个 Hidden |
+| `--suite smoke` | 16 × 8 | 2 / 5 | 快速检查编译、四条路径、双 worker 和回退 |
+| `--suite quick`（默认） | 88 × 8 | 10 / 100 | H2816、7168，含 EP4 至 EP512 |
+| `--suite full` | 400 × 8 | 10 / 100 | 扩大基础矩阵，路由模式覆盖每个 EP 的 8、32 核及三个 Hidden |
+| `--suite scalar` | 340 × 2 | 10 / 100 | 仅比较原始 A 和 4 B 展平 H，覆盖列连续、奇数列和源偏移 |
 
 表中按默认 `--cache both` 计数，包含精度专测和回退。可用 `--cache fixed` 固定地址，或 `--cache rotate` 在内核中轮换四套源与目标地址。索引和前缀保持不变，轮换不保证清空缓存。默认每次启动循环 `--inner 8` 轮，轮换要求该值为 4 的倍数。其他参数包括 `--warmup`、`--iterations`、`--seed` 和 `--help`。
 
 ```bash
 # 只检查环境和基本正确性
 bash benchmarks/clos/simt_gather/run.sh --suite smoke
+
+# 4 B 打包专项，同一组 A 和 H 共用输入、路由及 CPU 参考结果
+bash benchmarks/clos/simt_gather/run.sh --suite scalar --device 0
 
 # 采集更多稳态样本
 bash benchmarks/clos/simt_gather/run.sh --suite full --device 0 --warmup 10 --iterations 100
@@ -43,10 +47,23 @@ bash benchmarks/clos/simt_gather/run.sh --suite full --device 0 --warmup 10 --it
 | E | 8 B | 将单个 Channel 的 uint2 展平后分配给 128 个线程 | 和 D 比较跨行排布 |
 | F | 16 B | uint4，最多 32 列时每行 8 线程，其余每行 16 线程 | 观察更宽向量 |
 | G | 8 B | 同 D，每个 16 线程组的首线程读 token，再用 asc_shfl 广播 | 和 D 比较索引读取 |
+| H | 4 B | 按 32 位字展平每个 Channel，128 线程通过原始的两个 stride 读源数据 | 和 A 比较跨行排布 |
 
 访问宽度为源代码中每线程每个元素的宽度。编译器可能拆分访存。若 PATH 同时提供 [msobjdump](https://asc.gitcode.com/guide/programming_guide/appendix/msobjdump_tool.html) 和支持目标架构的 `llvm-objdump`，构建脚本会尝试从最终动态库提取设备对象并生成 `device_elf/*.asm`。可按 `gather_Original`、`gather_Pair16` 等入口核对实际指令。缺少反汇编工具时仍可执行测试。
 
 每 128 个 hidden 元素对应一个 4 B Scale。H2816 每行 22 列、88 B，可用 uint2。F 对这类行宽回退到 A。列连续、源地址偏移一个字、token 跨度为零和奇数列另设四组 131 token 的边界用例。向量条件不满足时由 Host 选择 A 并在 `effective` 中记录，回退只验证兼容路径。
+
+## 4 B 标量专项
+
+`scalar` 使用 4 组 131 token 的精度专测，另有 336 组计时配置。A、H 始终分别执行原始和展平内核。每组先后顺序交替轮换，`summary.csv` 的 `position` 记录实际运行次序。输出按 A、H 排列。报告按输入和路径汇总加速比、最小值及 H 更快的组数。
+
+| 输入 | Scale 列数 | 源视图步长（以 4 B 为单位） |
+|---|---|---|
+| 列连续 | 22、56 | `(1, tokens)` |
+| 奇数列 | 23、55 | `(cols, 1)`，每行无填充 |
+| 源偏移 4 B | 22、56 | `(cols, 1)`，源首地址保留 4 B 对齐，未对齐到 8 B 或 16 B |
+
+每个输入和列数均测 8、32 核预算及固定、四槽轮换两种地址模式。Direct 采用 T4096、T16384 随机索引。路由回放沿用下文 6 种 EP 配置，分别计时 Self 和对应的 Helper 或 Sender。仅比较单次启动时可用 `--suite scalar --cache fixed --inner 1 --seed 20260824`。
 
 ## 工作负载
 
@@ -77,6 +94,7 @@ bash benchmarks/clos/simt_gather/run.sh --suite full --device 0 --warmup 10 --it
 ## 数据与同步约定
 
 - 只模拟一个源 rank（0）。输入、索引、前缀和输出均在本卡 GM，完全不启动网络通信。每次 VF 使用 128 个线程。每个输出元素均按 32 bit 原样拷贝。
+- H 沿用 A 的核间分工、GM 区间和 UB 布局。在每个核负责的一段输出中，线程 `t` 写入字序号 `i = t + 128 * k`，只处理 `i < count * cols`。各线程的余数不同，写入互不重叠。源行由 `plan[i // cols]` 给出，源列为 `i % cols`。读写只要求 4 B 对齐，沿用原有栅栏，不增加额外缓存。
 - 每份输入是一个独立的行连续或列连续视图。地址为 `src + slot * src_pitch + src_offset + token * token_stride + col * scale_stride`，单位为 32 bit 字。源、目标和每行步长都满足 8/16 字节对齐后才能用相应短向量。索引按 `[peer, channel, plan_stride]` 存放，Channel 内 token 升序，stride 补到 8 个 int32。Prefix 是每个 peer 各 Channel 的包含式行数前缀和。
 - 输出每个槽从 `slot * dst_pitch + 32` 个字开始。远端第 p 个 peer 从 `p * tokens * scales` 个字开始，行区间由相邻前缀确定。稀疏场景用 peer 空余空间放轮换槽，只在所有槽与保护区都放得下时使用。否则整块轮换。各槽独立，头尾保留检查区。
 - 基础模式按行切分，Self 模式按 Channel 轮转，Helper 模式按 `peer * 32 + channel` 轮转，Sender 模式按仓库 WorkerPeer 选 peer，双 worker 各处理连续一半 Channel。任一有效输出行只属于一个 AIV。每个核独立重复，不需要跨核或跨卡 barrier。

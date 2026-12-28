@@ -51,7 +51,7 @@ uint32_t Pitch(size_t words)
 void Measure(Input c, const uint32_t* input, const int32_t* plan, const int32_t* prefixes,
              uint32_t* actual, size_t result_words, float* elapsed_ms, uint64_t* cycles)
 {
-    if (c.variant > Shuffle || c.path > Sender || !c.cores || c.cores > 32 || !c.world || c.world > 512 ||
+    if (c.variant > FlatScalar || c.path > Sender || !c.cores || c.cores > 32 || !c.world || c.world > 512 ||
         !c.peers || c.peers > 64 || (c.workers != 1 && c.workers != 2) || !c.tokens || c.tokens > 16384 ||
         !c.cols || c.cols > 64 || c.src_offset > 3 || !c.plan_stride || c.plan_stride > c.tokens + 7 ||
         (c.slots != 1 && c.slots != 4) || !c.inner || c.inner % c.slots || !c.iterations ||
@@ -89,7 +89,7 @@ void Measure(Input c, const uint32_t* input, const int32_t* plan, const int32_t*
     Device src(size_t(src_pitch) * c.slots * 4), dst(dst_words * 4);
     Device ids(size_t(c.world) * kChannels * c.plan_stride * 4), prefix(size_t(c.world) * kChannels * 4);
     Device ticks(size_t(c.cores) * kCoreWords * sizeof(uint64_t));
-    const uint32_t width = c.variant <= Scalar16 ? 1 : c.variant == Quad ? 4 : 2;
+    const uint32_t width = (c.variant <= Scalar16 || c.variant == FlatScalar) ? 1 : c.variant == Quad ? 4 : 2;
     if (width > 1 && (c.scale_stride != 1 || c.token_stride % width || c.cols % width ||
                       uintptr_t(src.data() + c.src_offset * 4) % (width * 4) || uintptr_t(dst.ptr) % (width * 4)))
         throw std::invalid_argument("vector alignment");
