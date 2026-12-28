@@ -55,7 +55,7 @@ bash benchmarks/clos/simt_gather/run.sh --suite full --device 0 --warmup 10 --it
 
 ## 4 B 标量专项
 
-`scalar` 使用 4 组 131 token 的精度专测，另有 336 组计时配置。A、H 始终分别执行原始和展平内核。每组先后顺序交替轮换，`summary.csv` 的 `position` 记录实际运行次序。输出按 A、H 排列。报告按输入和路径汇总加速比、最小值及 H 更快的组数。
+`scalar` 使用 4 组 131 token 的精度专测，另有 336 组计时配置。A、H 始终分别执行原始和展平内核。同一输入布局、列数和路径内交替轮换执行顺序，`summary.csv` 的 `position` 记录实际运行次序。输出按 A、H 排列。报告按输入、列数和路径汇总加速比、最小值及 H 更快的组数。
 
 | 输入 | Scale 列数 | 源视图步长（以 4 B 为单位） |
 |---|---|---|

@@ -8,6 +8,7 @@ import os
 import platform
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -117,11 +118,16 @@ def run(lib, args, cases, variants, records):
         writer = csv.writer(raw)
         writer.writerow(["case", "variant", "effective", "sample", "launch_us", "max_aiv_cycles"])
         summary = None
+        order_counts = Counter()
         for i, case in enumerate(cases, 1):
             buffers = prepare(case, args.seed)
             group = []
-            # Counterbalance the two scalar kernels. Keep the report in A, H order.
-            reverse = args.suite == "scalar" and (i // 2 + args.seed) % 2
+            # Balance A/H order within each layout, row width and path.
+            reverse = False
+            if args.suite == "scalar":
+                key = (case.layout, case.cols, case.path)
+                reverse = (order_counts[key] + args.seed) % 2
+                order_counts[key] += 1
             order = variants[::-1] if reverse else variants
             for position, variant in enumerate(order, 1):
                 rec, launch, ticks = measure(lib, args, case, buffers, variant)
@@ -212,18 +218,22 @@ def write_report(args, records, variants, total, error):
             "",
             "汇总本次选中的地址模式。低于 1× 表示变慢，远端打包包括 Helper 和 Sender。",
             "",
-            "|输入|路径|有效组|H 更快|Kernel P50 中位|最小|Gather 中位|",
-            "|---|---|---:|---:|---:|---:|---:|",
+            "|输入|列数|路径|有效组|H 更快|Kernel P50 中位|最小|Gather 中位|",
+            "|---|---:|---|---:|---:|---:|---:|---:|",
         ])
-        for layout, title in (("column", "列连续"), ("row", "奇数列"), ("offset", "源偏移 4 B")):
+        titles = {"column": "列连续", "row": "奇数列", "offset": "源偏移 4 B"}
+        measured = [r for r in records if r["variant"] == "H_flat_scalar" and r["speedup"]]
+        for layout, cols in sorted({(r["layout"], r["scale_cols"]) for r in measured}):
             for stage, paths in (("基础", ("direct",)), ("本卡", ("self",)), ("远端打包", ("helper", "sender"))):
-                rows = [r for r in records if r["variant"] == "H_flat_scalar" and r["layout"] == layout
-                        and r["path"] in paths and r["speedup"]]
+                rows = [
+                    r for r in measured
+                    if r["layout"] == layout and r["scale_cols"] == cols and r["path"] in paths
+                ]
                 if rows:
                     times = [r["speedup"] for r in rows]
                     cycles = [r["gather_speedup"] for r in rows]
                     lines.append(
-                        f"|{title}|{stage}|{len(rows)}|{sum(x > 1 for x in times)}|"
+                        f"|{titles[layout]}|{cols}|{stage}|{len(rows)}|{sum(x > 1 for x in times)}|"
                         f"{np.median(times):.3f}×|{min(times):.3f}×|{np.median(cycles):.3f}×|"
                     )
     lines.extend(
