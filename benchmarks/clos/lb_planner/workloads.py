@@ -68,7 +68,15 @@ def edges(ep):
     # A partial transfer cannot lower the peak. The committed prefix must be empty.
     blocks = ([2, 2] + [0] * (home - 2)) * (3 * ep // 4) + [0] * (EXPERTS // 4)
     yield "rollback", 0, [b * ALIGN for b in blocks]
+    # Two partial transfers from the last five ranks. The target rises to 11
+    # and both former donors become receivers while the other donors stay live.
+    ranks = [[0, 0]] * 2 + [[5, 5]] * (ep - 7) + [[7, 7]] * 5
+    yield "donor_to_receiver", 0, [b * ALIGN for r in ranks for b in r + [0] * (home - 2)]
     if ep == 512:
+        # The first transfer changes (9, 17) to (9, 9). Pick expert 0 on the
+        # tie, then switch back to expert 1 when the next five blocks leave.
+        blocks = [9, 17, 7, 0, 5, 0, 2, 0] + [5, 5] * (ep - 4)
+        yield "expert_tie", 0, [b * ALIGN for b in blocks]
         blocks = [510, 510] * 256 + [2, 2] * 256
         yield "repeat_gap", 0, [b * ALIGN for b in blocks]
         blocks = [v for r in range(160) for v in (r + 1, 0)] + [355, 355] * 352

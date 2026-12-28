@@ -120,29 +120,52 @@ struct Candidate {
     int tie;       // load descending, rank ascending
 };
 
+__simt_callee__ inline Candidate ScoreRank(const __ubuf__ int* w, int r, int target, int gap, bool capacity_order)
+{
+    const int load = w[Load + r];
+    if (load <= target) return {0, -1};
+    const int cap = w[Capacity + r];
+    const int take = capacity_order ? cap : Min(cap, gap);
+    const int key = 2 * take + int(!capacity_order && take == gap && load - target == gap);
+    return {key, Heavy(load, r)};
+}
+
 template <int EP>
-__simt_callee__ inline Candidate CompareGroup(const __ubuf__ int* w, int target, int gap, bool capacity_order)
+__simt_callee__ inline Candidate CompareGroup(const __ubuf__ int* w, int target, int gap)
 {
     constexpr int size = EP / kLanes;
     Candidate best{0, -1};
     for (int j = 0; j < size; ++j) {
         const int r = int(threadIdx.x) * size + j;
-        const int load = w[Load + r];
-        if (load <= target) continue;
-        const int cap = w[Capacity + r];
-        const int take = capacity_order ? cap : Min(cap, gap);
-        const int key = 2 * take + int(!capacity_order && take == gap && load - target == gap);
-        const int tie = Heavy(load, r);
-        if (key > best.priority || (key == best.priority && tie > best.tie)) best = {key, tie};
+        const Candidate cur = ScoreRank(w, r, target, gap, false);
+        if (cur.priority > best.priority || (cur.priority == best.priority && cur.tie > best.tie)) best = cur;
     }
     return best;
 }
 
-__simt_callee__ inline int Winner(Candidate candidate)
+__simt_callee__ inline Candidate ReduceCandidate(Candidate candidate)
 {
     const int key = asc_reduce_max(candidate.priority);
     const int tie = asc_reduce_max(candidate.priority == key ? candidate.tie : -1);
+    return {key, tie};
+}
+
+__simt_callee__ inline int Winner(Candidate candidate)
+{
+    const int tie = ReduceCandidate(candidate).tie;
     return tie < 0 ? -1 : RankOf(tie);
+}
+
+// Each rank of the changed group gets one lane. All 32 lanes participate in
+// both reductions, even for EP64 where only the first two read UB.
+template <int EP>
+__simt_callee__ inline Candidate RescoreGroup(const __ubuf__ int* w, int group, int target, int gap, bool partial)
+{
+    constexpr int size = EP / kLanes;
+    const int lane = threadIdx.x;
+    Candidate local{0, -1};
+    if (lane < size) local = ScoreRank(w, group * size + lane, target, gap, partial);
+    return ReduceCandidate(local);
 }
 
 template <int EP>
@@ -206,7 +229,8 @@ __simt_callee__ inline void Search(__ubuf__ int* w)
                 // With a partial winner every previous candidate was too small.
                 // Old, now ineligible heads are upper bounds. Accept the winner
                 // only if it remains eligible and nobody can now fill the gap.
-                if (lane == dirty) saved = CompareGroup<EP>(w, target, gap, partial);
+                const Candidate replacement = RescoreGroup<EP>(w, dirty, target, gap, partial);
+                if (lane == dirty) saved = replacement;
                 const int best = Winner(saved);
                 if (best >= 0 && w[Load + best] > target && (!partial || w[Capacity + best] < gap)) {
                     donor = best;
@@ -230,7 +254,7 @@ __simt_callee__ inline void Search(__ubuf__ int* w)
                 }
             }
             if (donor < 0) {
-                saved = CompareGroup<EP>(w, target, gap, false);
+                saved = CompareGroup<EP>(w, target, gap);
                 donor = Winner(saved);
                 if (donor < 0) break;
                 ++scans;
@@ -238,31 +262,15 @@ __simt_callee__ inline void Search(__ubuf__ int* w)
             }
 
             const int before = w[Load + donor];
-            const int take = Min(w[Capacity + donor], gap);
+            const int cap = w[Capacity + donor];
+            const int take = Min(cap, gap);
             const int remaining = before - take;
+            const int received = target - gap + take;
             const int e = w[Expert + donor];
             dirty = cache_valid ? donor / size : -1;
             partial = cache_valid && take < gap;
             last_gap = gap;
             last_target = target;
-            // Finish all cross-lane reads before updating shared UB state.
-            asc_syncthreads();
-            if (lane == donor / size) {
-                Mark<EP>(w, donor, before, initial, false);
-                w[Counts + e] -= take;
-                w[Load + donor] = remaining;
-                RefreshExpert<EP>(w, donor);
-                Mark<EP>(w, donor, remaining, initial, true);
-            }
-            if (lane == dst / size) {
-                // Negative encoding retains the final load but removes this
-                // receiver from every future election, even for an empty rank.
-                w[Load + dst] = ~(target - gap + take);
-                w[Order + dst] = EP - left + 1;
-                w[Before + dst] = before;
-                w[TrialId + dst] = e;
-                w[TrialTake + dst] = take;
-            }
             --left;
             slack -= gap - take;
             if (slack < 0) {
@@ -270,6 +278,38 @@ __simt_callee__ inline void Search(__ubuf__ int* w)
                 target += delta;
                 slack += delta * left;
                 ++raises;
+            }
+            // Finish all cross-lane reads before updating shared UB state.
+            asc_syncthreads();
+            if (lane == donor / size) {
+                Mark<EP>(w, donor, before, initial, false);
+                w[Load + donor] = remaining;
+                // The target never decreases. A donor at or below it can
+                // still receive later, but its expert state is never used again.
+                if (remaining > target) {
+                    if constexpr (kExperts / EP == 2) {
+                        // The other expert owns the entire complement. Counts
+                        // is no longer needed after Initialize for this shape.
+                        const int other = before - cap;
+                        const int updated = cap - take;
+                        const bool swap = other > updated || (other == updated && (e & 1));
+                        w[Capacity + donor] = Max(updated, other);
+                        w[Expert + donor] = e ^ int(swap);
+                    } else {
+                        w[Counts + e] = cap - take;
+                        RefreshExpert<EP>(w, donor);
+                    }
+                    Mark<EP>(w, donor, remaining, initial, true);
+                }
+            }
+            if (lane == dst / size) {
+                // Negative encoding retains the final load but removes this
+                // receiver from every future election, even for an empty rank.
+                w[Load + dst] = ~received;
+                w[Order + dst] = EP - left;
+                w[Before + dst] = before;
+                w[TrialId + dst] = e;
+                w[TrialTake + dst] = take;
             }
             asc_syncthreads();
             RefreshGroups<EP>(w, dst, donor, remaining, lo, hi);

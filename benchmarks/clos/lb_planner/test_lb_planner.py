@@ -7,7 +7,7 @@ from pathlib import Path
 
 from bench import STATS, check_output, check_trace
 from profile_tasks import attach_durations
-from workloads import EPS, edges, reference, synthetic, validate
+from workloads import EPS, EXPERTS, edges, reference, synthetic, validate
 
 
 class PlannerChecks(unittest.TestCase):
@@ -22,6 +22,26 @@ class PlannerChecks(unittest.TestCase):
         self.assertEqual(reference(cases["partial"], 512, 100).raises, 30)
         plan = reference(cases["single_hot"], 512, 0)
         self.assertEqual((plan.cut, plan.peak), (511, 512))
+
+    def test_donor_to_receiver(self):
+        for ep in EPS:
+            with self.subTest(ep=ep):
+                counts = next(x for name, _, x in edges(ep) if name == "donor_to_receiver")
+                plan = reference(counts, ep, 0)
+                self.assertEqual((plan.initial_target, plan.target, plan.cut, plan.peak), (10, 11, 7, 11))
+                home = EXPERTS // ep
+                self.assertEqual(plan.records[:4], [
+                    (0, 14, (ep - 5) * home, 7),
+                    (1, 14, (ep - 4) * home, 7),
+                    (ep - 5, 14, (ep - 3) * home, 4),
+                    (ep - 4, 14, (ep - 2) * home, 4),
+                ])
+
+    def test_two_expert_tie(self):
+        counts = next(x for name, _, x in edges(512) if name == "expert_tie")
+        plan = reference(counts, 512, 0)
+        self.assertEqual(plan.records, [(3, 26, 1, 8), (2, 18, 0, 5), (1, 13, 1, 3)])
+        self.assertEqual((plan.cut, plan.peak), (3, 10))
 
     def test_deterministic_mixed_and_mild(self):
         for k in range(4):
