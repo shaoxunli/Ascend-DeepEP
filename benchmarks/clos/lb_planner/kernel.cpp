@@ -4,16 +4,26 @@
 #include "simt_api/device_warp_functions.h"
 #include "common/platform.h"
 #include "planner_vf.h"
+#include "statistics.h"
 
 namespace lb {
 using namespace AscendC;
 constexpr int kBytes = Words * sizeof(int);
 static_assert(kBytes <= ascend_deepep::platform::kKernelUbBytes && kBytes % 32 == 0);
 
-template <int EP>
+template <int EP, bool Gate>
 __simt_vf__ __launch_bounds__(32) inline void PlanVf(__ubuf__ int* w, int bp)
 {
-    Initialize<EP>(w, bp);
+    Initialize<EP, Gate>(w, bp);
+    if constexpr (Gate) {
+        if (!w[Header + 3]) {
+            for (int r = threadIdx.x; r < EP; r += kLanes) {
+                w[Order - 2 * EP + r] = -1;
+                w[Order - EP + r] = 0;
+            }
+            return;
+        }
+    }
     BuildIndex<EP>(w);
     Search<EP, false>(w);
     Commit<EP, false>(w);
@@ -44,7 +54,7 @@ __aicore__ inline void ClearIndex(LocalTensor<int32_t> local)
     PipeBarrier<PIPE_V>();
 }
 
-template <int EP, bool Trace>
+template <int EP, bool Trace, bool Gate = false>
 __aicore__ inline void Run(int bp, GM_ADDR input, GM_ADDR output)
 {
     TPipe pipe;
@@ -59,9 +69,10 @@ __aicore__ inline void Run(int bp, GM_ADDR input, GM_ADDR output)
         DataCopy(local, src, kExperts);
         ClearIndex(local);
         Fence<HardEvent::MTE2_V>();
-        asc_vf_call<PlanVf<EP>>(dim3(kLanes), w, bp);
+        asc_vf_call<PlanVf<EP, Gate>>(dim3(kLanes), w, bp);
         Fence<HardEvent::V_MTE3>();
         DataCopy(dst, local[Order - 2 * EP], 2 * EP);
+        if constexpr (Gate) DataCopy(dst[2 * EP], local[Header], kStatus);
         Fence<HardEvent::MTE3_S>();
     } else {
         // Isolate diagnostic fences, counters and trial output from the timed symbol.
@@ -113,6 +124,11 @@ __aicore__ inline void Run(int bp, GM_ADDR input, GM_ADDR output)
     {                                                                                                 \
         lb::Run<EP, false>(bp, input, output);                                                         \
     }                                                                                                 \
+    extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void clos_lb_gated_##EP(             \
+        int bp, GM_ADDR input, GM_ADDR output)                                                         \
+    {                                                                                                 \
+        lb::Run<EP, false, true>(bp, input, output);                                                    \
+    }                                                                                                 \
     extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void clos_lb_trace_##EP(             \
         int bp, GM_ADDR input, GM_ADDR output)                                                         \
     {                                                                                                 \
@@ -139,4 +155,19 @@ extern "C" void launch_lb(void* stream, lb::Config config, uint8_t* input, uint8
         LAUNCH(512);
     }
 #undef LAUNCH
+}
+
+void lb::launch_global_plan(void* stream, Config cfg, int rank, int32_t* gathered, int32_t* workspace, int32_t* output)
+{
+    launch_global(stream, gathered, workspace, cfg.ep, rank);
+    auto* counts = reinterpret_cast<uint8_t*>(workspace + kGlobal);
+    auto* plan = reinterpret_cast<uint8_t*>(output);
+#define GATED(EP) case EP: clos_lb_gated_##EP<<<1, kBytes, stream>>>(cfg.bp, counts, plan); break
+    switch (cfg.ep) {
+        GATED(64);
+        GATED(128);
+        GATED(256);
+        GATED(512);
+    }
+#undef GATED
 }

@@ -50,7 +50,7 @@ __simt_callee__ inline void RefreshExpert(__ubuf__ int* w, int r)
     w[Expert + r] = best;
 }
 
-template <int EP>
+template <int EP, bool Gate = false>
 __simt_callee__ inline void Initialize(__ubuf__ int* w, int bp)
 {
     constexpr int size = EP / kLanes, home = kExperts / EP;
@@ -65,11 +65,26 @@ __simt_callee__ inline void Initialize(__ubuf__ int* w, int bp)
             w[Counts + e] = blocks;
             load += blocks;
         }
-        RefreshExpert<EP>(w, r);
+        if constexpr (!Gate) RefreshExpert<EP>(w, r);
         w[Load + r] = load;
         sum += load;
         lo = Min(lo, Light(load, r));
         hi = Max(hi, Heavy(load, r));
+    }
+    const int total = asc_reduce_add(sum);
+    const int peak = asc_reduce_max(hi) / kRanks;
+    const int lower = (total + EP - 1) / EP;
+    const int initial = lower + (lower * bp) / 10000;
+    if (lane == 0) {
+        w[Header] = initial;
+        w[Header + 1] = total;
+        w[Header + 2] = peak;
+    }
+    if constexpr (Gate) {
+        if (lane >= 3 && lane < 8) w[Header + lane] = lane == 3 && peak > initial;
+        asc_syncthreads();
+        if (peak <= initial) return;
+        for (int j = 0; j < size; ++j) RefreshExpert<EP>(w, lane * size + j);
     }
     for (int r = lane; r < kRanks; r += kLanes) {
         w[Order + r] = 0;
@@ -79,14 +94,6 @@ __simt_callee__ inline void Initialize(__ubuf__ int* w, int bp)
     }
     w[GroupMin + lane] = lo;
     w[GroupMax + lane] = hi;
-    const int total = asc_reduce_add(sum);
-    const int peak = asc_reduce_max(hi) / kRanks;
-    const int lower = (total + EP - 1) / EP;
-    if (lane == 0) {
-        w[Header] = lower + (lower * bp) / 10000;
-        w[Header + 1] = total;
-        w[Header + 2] = peak;
-    }
     if (lane < kStatsWords) w[Stats + lane] = 0;
     asc_syncthreads();
 }

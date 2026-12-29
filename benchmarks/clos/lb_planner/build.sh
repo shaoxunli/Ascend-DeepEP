@@ -19,6 +19,9 @@ set -x
 "$bisheng" "${flags[@]}" "${includes[@]}" -xasc --npu-arch=dav-3510 \
     --cce-auto-infer-kernel-type=false -DASCEND_DEEPEP_ARCH=3510 -DUSE_SIMT \
     -c "$here/kernel.cpp" -o kernel.o
+"$bisheng" "${flags[@]}" "${includes[@]}" -xasc --npu-arch=dav-3510 \
+    --cce-auto-infer-kernel-type=false -DASCEND_DEEPEP_ARCH=3510 -DUSE_SIMT \
+    -c "$here/statistics.cpp" -o statistics.o
 "${CXX:-g++}" "${flags[@]}" "${includes[@]}" -c "$here/host.cpp" -o host.o
-"$bisheng" -shared --cce-fatobj-link kernel.o host.o -L"$sdk/lib64" -L"$sdk/$arch/lib64" \
-    -Wl,--no-as-needed -lruntime -lascendcl -ldl -lstdc++ -o libclos_lb_planner.so
+"$bisheng" -shared --cce-fatobj-link kernel.o statistics.o host.o -L"$sdk/lib64" -L"$sdk/$arch/lib64" \
+    -Wl,--no-as-needed -lruntime -lascendcl -lhccl -ldl -lstdc++ -o libclos_lb_planner.so

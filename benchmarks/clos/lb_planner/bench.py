@@ -33,7 +33,10 @@ def parse_args():
                         help="initial tolerance in basis points, 100 = 1%%")
     parser.add_argument("--cases", type=int, default=8, help="samples per synthetic workload (1..128)")
     choice = parser.add_mutually_exclusive_group()
-    choice.add_argument("--workload", choices=("all", "edge", *DISTRIBUTIONS), default="all")
+    choice.add_argument("--workload", choices=("all", "edge", "balanced", "at_limit", "over_limit", *DISTRIBUTIONS),
+                        default="all")
+    parser.add_argument("--pipeline", action="store_true",
+                        help="TopK -> statistics -> gated plan, replay peer histograms without network (requires numpy)")
     choice.add_argument("--counts-file", type=Path, help="JSON array of 1024 global row counts or a list of arrays")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=20, help="launches in each timed event interval")
@@ -44,6 +47,10 @@ def parse_args():
     modes.add_argument("--cpu-only", action="store_true", help="generate and validate the CPU oracle only")
     modes.add_argument("--msprof", action="store_true", help="also collect and match per-kernel Task Duration")
     args = parser.parse_args()
+    if args.pipeline and args.counts_file:
+        parser.error("use built-in workloads for pipeline replay")
+    if not args.pipeline and args.workload in ("balanced", "at_limit", "over_limit"):
+        parser.error("balanced/at_limit/over_limit require --pipeline")
     if not (0 <= args.device and 1 <= args.cases <= 128 and 0 <= args.warmup <= 100000
             and 1 <= args.iterations <= 100000 and 1 <= args.samples <= 10000):
         parser.error("check device, cases, warmup, iterations and samples")
@@ -59,7 +66,10 @@ def parse_args():
 
 
 def inputs(args, ep):
-    if args.counts_file:
+    if args.pipeline:
+        import pipeline
+        yield from pipeline.inputs(args, ep)
+    elif args.counts_file:
         data = json.loads(args.counts_file.read_text(encoding="utf-8"))
         if not isinstance(data, list) or not data:
             raise ValueError("empty or invalid counts file")
@@ -161,7 +171,14 @@ def run_cases(args):
                     row.update(rounds=len(plan.records), committed=plan.cut, peak=plan.peak,
                                initial_peak=plan.initial_peak, initial_target=plan.initial_target,
                                target=plan.target, raises=plan.raises)
-                    if device:
+                    if args.pipeline:
+                        import pipeline
+                        try:
+                            pipeline.run_case(device, args, row, counts, plan)
+                        except Exception:
+                            print(f"Failed case {row}", file=sys.stderr)
+                            raise
+                    elif device:
                         try:
                             row.update(measure(device, args, ep, bp, counts, plan))
                         except Exception:
@@ -184,10 +201,14 @@ def write_rows(path, rows):
 def report(rows, out):
     groups = {}
     for r in rows:
-        for name in (r["workload"], "overall"):
+        names = [r["workload"], "overall"]
+        if "triggered" in r:
+            names.append("triggered" if int(r["triggered"]) else "bypassed")
+        for name in names:
             groups.setdefault((r["ep"], r["tolerance_bp"], name), []).append(r)
     summary = []
     metrics = ["rounds", "committed", "fallback", "event_us", "kernel_us", "trace_total_us"]
+    metrics += ["local_us", "global_us", "gated_us", "kernel_sum_us", "span_us", "gap_us"]
     metrics += [f"trace_{name}_us" for name in PHASES]
     for (ep, bp, name), data in groups.items():
         row = dict(ep=ep, tolerance_bp=bp, workload=name, cases=len(data))
@@ -199,7 +220,7 @@ def report(rows, out):
                              ("p95", values[math.ceil(len(values) * 0.95) - 1]), ("max", values[-1])):
                 row[f"{key}_{tag}"] = round(val, 5)
         summary.append(row)
-        display = ["rounds", "kernel_us", "event_us", "trace_search_us"]
+        display = ["rounds", "kernel_us", "event_us", "trace_search_us", "kernel_sum_us", "span_us"]
         timings = "  ".join(f"{key}={row[key + '_p50']:.2f}/{row[key + '_p95']:.2f}"
                             for key in display if key in data[0])
         print(f"EP{ep}  bp={bp}  {name:12s} n={len(data):3d}  P50/P95  {timings}")
@@ -224,7 +245,11 @@ def profile(args):
         rows = list(csv.DictReader(f))
     if not rows or "event_us" not in rows[0]:
         raise RuntimeError("missing verified event measurements in profiled run")
-    attach_durations(rows, profile_dir, args.warmup, args.iterations, args.samples)
+    if args.pipeline:
+        from profile_tasks import attach_pipeline
+        attach_pipeline(rows, profile_dir, args.warmup, args.iterations, args.samples)
+    else:
+        attach_durations(rows, profile_dir, args.warmup, args.iterations, args.samples)
     write_rows(out / "cases.csv", rows)
     report(rows, out)
 
@@ -233,6 +258,8 @@ def main():
     args = parse_args()
     out = args.out_dir
     out.mkdir(parents=True, exist_ok=True)
+    if args.pipeline:
+        print("Single-NPU TopK replay. Peer histograms preloaded. No inter-device communication.", flush=True)
     if not args.cpu_only and not args.no_build:
         subprocess.run(["bash", str(HERE / "build.sh"), str(BUILD)], check=True)
     if args.msprof:
@@ -242,7 +269,9 @@ def main():
             print("CPU reference only. No device kernel or device timing.")
         rows = run_cases(args)
         write_rows(out / "cases.csv", rows)
-        if not args.cpu_only:
+        if args.pipeline and not args.cpu_only:
+            print(f"PASS: {len(rows)} cases, all interval statistics, gates and plans match CPU.")
+        elif not args.cpu_only:
             print(f"PASS: {len(rows)} cases, timed outputs and all diagnostic transfers agree with the CPU reference.")
         report(rows, out)
     (out / "config.json").write_text(json.dumps(vars(args), indent=2, default=str) + "\n", encoding="utf-8")

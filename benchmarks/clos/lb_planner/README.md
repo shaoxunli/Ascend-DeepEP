@@ -1,5 +1,7 @@
 # global_clos 单卡负载均衡 Planner
 
+从本卡 TopK 开始实测，请使用 [Expert Statistics 与 Planner 串联测试](PIPELINE.md)。运行 `./run.sh --pipeline --ep 64 128 --cases 12 --msprof` 可分别查看触发和未触发两组结果。单卡回放不计跨卡传输。以下命令不加 `--pipeline` 时，仅测已知全组计数的 Planner。
+
 在一张 Ascend 950 上回放全组专家计数。正式 Kernel 使用 1 个 AIV、1 个 32 线程 Warp，运行版本 C 的分组索引、历史候选复用和完整回查。每轮只确定一个主卡与接收卡配对。一次 Kernel 调用从读取 1024 个全局命中数开始，到写回所有接收卡的专家编号和迁移块数结束。
 
 EP 表示模拟的逻辑 Rank 数。计时包含输入输出的 GM 搬运、初始化、索引维护、决策循环和最佳前缀提交。全局计数汇总、跨卡通信、物理 TopK 重写、权重预取、Dispatch 和梯度归并均在测量范围之外。目录独立于生产 DeepEP，运行无需初始化 Buffer、安装 PyTorch 或拉取 SHMEM 子模块。
