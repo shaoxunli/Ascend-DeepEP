@@ -52,6 +52,21 @@ class StatisticsChecks(unittest.TestCase):
             self.assertEqual(rank, (0, 63, 32)[i])
             self.assertEqual(int(offsets.sum()), rank * 8192 * 8)
 
+    def test_hot_topk_and_source_cuts(self):
+        from pipeline import CORES, TOKENS, inputs, make_batch, golden
+        for ep in EPS:
+            hot = [x for x in inputs(SimpleNamespace(workload="edge"), ep) if x[0] == "hot_topk"]
+            self.assertEqual([x[1] for x in hot], list(range(ep - 8, ep)))
+            for name, i, counts in hot:
+                rank, ids, table = make_batch(ep, name, i, counts)
+                stats = golden(ids, table, rank)
+                self.assertEqual(rank, i)
+                active = np.flatnonzero(counts)
+                self.assertEqual(len(active), 8)
+                np.testing.assert_array_equal(stats[CORES, active], TOKENS)
+                np.testing.assert_array_equal(stats[-1, active], rank * TOKENS)
+                np.testing.assert_array_equal(stats[:CORES, active[-1]], np.arange(CORES) * (TOKENS // CORES))
+
     def test_pipeline_spans_and_wrong_order(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)

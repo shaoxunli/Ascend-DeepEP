@@ -36,6 +36,13 @@ def inputs(args, ep):
         for tokens in (1, 31, 33, 129, 8191):
             # Use a real sparse TopK with only one valid unique expert per token.
             yield "masked", tokens, [tokens * ep] + [0] * (EXPERTS - 1)
+        # Concentrate every token on the same eight experts. Check all eight
+        # possible source cut positions in a group, including the last source.
+        hot = [0] * EXPERTS
+        for expert in (0, 1, 255, 256, 511, 512, 1022, 1023):
+            hot[expert] = TOKENS * ep
+        for rank in range(ep - 8, ep):
+            yield "hot_topk", rank, hot.copy()
     elif args.workload == "all":
         # Interleave modes to catch stale mappings across successive batches.
         series = [synthetic(ep, k, args.cases) for k in range(len(DISTRIBUTIONS))]
@@ -54,7 +61,7 @@ def inputs(args, ep):
 
 def make_batch(ep, name, index, counts):
     """Decompose the old global oracle into valid rank histograms without changing it."""
-    rank = (0, ep - 1, ep // 2)[index % 3]
+    rank = index if name == "hot_topk" else (0, ep - 1, ep // 2)[index % 3]
     rng = np.random.default_rng(7831 + index + 99991 * ep)
     values = np.asarray(counts, dtype=np.int64)
     # Round-robin across ranks, continuing at the previous expert's remainder.

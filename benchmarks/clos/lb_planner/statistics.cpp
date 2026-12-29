@@ -1,60 +1,83 @@
 #include "kernel_operator.h"
 #include "simt_api/common_functions.h"
 #include "simt_api/device_functions.h"
+#include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_warp_functions.h"
 #include "common/platform.h"
 #include "statistics.h"
 
 namespace lb {
 using namespace AscendC;
-constexpr int kStride = kExperts + 8;  // pad private histograms to stagger UB banks
+constexpr int kThreads = 256;
+constexpr int kWarps = kThreads / kCols;
 constexpr int kPerCore = kMaxRoutes / kCores;
-constexpr int kHistWords = kLanes * kStride;
-constexpr int kLocalBytes = (kHistWords + kExperts) * 4 + kPerCore * 8;
-constexpr int kGlobalBytes = (kRanks + 2) * kCols * 4;
+constexpr int kLocalBytes = kExperts * 4 + kPerCore * 8;
+constexpr int kGlobalBytes = (kRanks + 2 * kWarps) * kCols * 4;
 static_assert(kLocalBytes <= ascend_deepep::platform::kKernelUbBytes && kLocalBytes % 32 == 0);
 static_assert(kGlobalBytes <= ascend_deepep::platform::kKernelUbBytes && kGlobalBytes % 32 == 0);
-static_assert(kHistWords % 4 == 0 && kHistWords / 4 <= 255 * 64);
+static_assert(kCols == kLanes && kMaxTokens % kCores == 0 && kExperts <= 255 * 64);
 static_assert((kCores + 1) * kCols * 4 <= kLocalBytes);
 
-__simt_vf__ __launch_bounds__(32) inline void CountVf(const __ubuf__ int64_t* ids,
-                                                       __ubuf__ int32_t* hist, int slots)
+__simt_callee__ inline void CountOne(__ubuf__ int32_t* hist, int64_t expert)
 {
-    auto* mine = hist + threadIdx.x * kStride;
-    for (int i = threadIdx.x; i < slots; i += kLanes) {
-        const auto expert = ids[i];
-        if (expert == -1) continue;
-        if (uint64_t(expert) >= kExperts) {
-            __asc_simt_vf::__trap();
-            return;
-        }
-        ++mine[uint32_t(expert)];
+    if (uint64_t(expert) < kExperts) {
+        // Only the count is shared. Token order comes from the exclusive block scan.
+        asc_atomic_add(hist + uint32_t(expert), 1);
+    } else if (expert != -1) {
+        __asc_simt_vf::__trap();
     }
 }
 
-__simt_vf__ __launch_bounds__(128) inline void MergeVf(const __ubuf__ int32_t* hist, __ubuf__ int32_t* dst)
+__simt_vf__ __launch_bounds__(256) inline void CountVf(const __ubuf__ int64_t* ids,
+                                                      __ubuf__ int32_t* hist, int slots)
 {
-    for (int e = threadIdx.x; e < kExperts; e += 128) {
-        int sum = 0;
-        for (int lane = 0; lane < kLanes; ++lane) sum += hist[lane * kStride + e];
-        dst[e] = sum;
+    if (slots == kPerCore) {
+        static_assert(kPerCore % kThreads == 0);
+#pragma unroll
+        for (int j = 0; j < kPerCore / kThreads; ++j)
+            CountOne(hist, ids[threadIdx.x + j * kThreads]);
+    } else {
+        for (int i = threadIdx.x; i < slots; i += kThreads) CountOne(hist, ids[i]);
     }
 }
 
-// Each column belongs to one thread. No atomics and no nondeterministic ordinals.
-template <bool Local>
-__simt_vf__ __launch_bounds__(32) inline void ScanVf(__ubuf__ int32_t* tile, int rows, int rank)
+__simt_vf__ __launch_bounds__(32) inline void ScanLocalVf(__ubuf__ int32_t* tile)
 {
-    const int col = threadIdx.x;
+    int sum = 0;
+#pragma unroll
+    for (int row = 0; row < kCores; ++row) {
+        auto& value = tile[row * kCols + threadIdx.x];
+        const int next = sum + value;
+        value = sum;
+        sum = next;
+    }
+    tile[kCores * kCols + threadIdx.x] = sum;
+}
+
+// Consecutive lanes own consecutive experts. Warp w sums source rows w, w+8, ...
+__simt_vf__ __launch_bounds__(256) inline void ReduceGlobalVf(__ubuf__ int32_t* tile, int rows, int rank)
+{
+    const int warp = threadIdx.x / kCols, col = threadIdx.x % kCols;
+    auto* scratch = tile + rows * kCols;
     int sum = 0, offset = 0;
-    for (int row = 0; row < rows; ++row) {
+#pragma unroll 4
+    for (int row = warp; row < rows; row += kWarps) {
         const int value = tile[row * kCols + col];
-        if constexpr (Local) tile[row * kCols + col] = sum;
-        else if (row == rank) offset = sum;
         sum += value;
+        if (row < rank) offset += value;
     }
-    tile[rows * kCols + col] = sum;
-    if constexpr (!Local) tile[(rows + 1) * kCols + col] = offset;
+    scratch[threadIdx.x] = sum;
+    scratch[kThreads + threadIdx.x] = offset;
+    asc_syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int w = 1; w < kWarps; ++w) {
+            sum += scratch[w * kCols + col];
+            offset += scratch[kThreads + w * kCols + col];
+        }
+        scratch[col] = sum;
+        scratch[kCols + col] = offset;
+    }
 }
 
 template <HardEvent E>
@@ -72,7 +95,11 @@ __aicore__ inline void Scan(LocalTensor<int32_t> tile, GlobalTensor<int32_t> row
     constexpr uint16_t stride = (kExperts - kCols) / 8;
     DataCopy(tile, rows[col], DataCopyParams{uint16_t(count), kCols / 8, stride, 0});
     SyncPipe<HardEvent::MTE2_V>();
-    asc_vf_call<ScanVf<Local>>(dim3(kCols), reinterpret_cast<__ubuf__ int32_t*>(tile.GetPhyAddr()), count, rank);
+    auto* ptr = reinterpret_cast<__ubuf__ int32_t*>(tile.GetPhyAddr());
+    if constexpr (Local)
+        asc_vf_call<ScanLocalVf>(dim3(kCols), ptr);
+    else
+        asc_vf_call<ReduceGlobalVf>(dim3(kThreads), ptr, count, rank);
     SyncPipe<HardEvent::V_MTE3>();
     if constexpr (Local)
         DataCopy(rows[col], tile, DataCopyParams{uint16_t(count), kCols / 8, 0, stride});
@@ -92,26 +119,23 @@ void clos_lb_local(GM_ADDR topk, int tokens, GM_ADDR workspace, GM_ADDR local)
     TBuf<TPosition::VECCALC> storage;
     pipe.InitBuffer(storage, kLocalBytes);
     auto hist = storage.Get<int32_t>();
-    auto ids = hist[kHistWords].ReinterpretCast<int64_t>();
-    auto partial = hist[kHistWords + 2 * kPerCore];
+    auto ids = hist[kExperts].ReinterpretCast<int64_t>();
     GlobalTensor<int64_t> input;
     GlobalTensor<int32_t> blocks, counts;
     input.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(topk));
     blocks.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspace));
     counts.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(local));
     if (slots) DataCopy(ids, input[first * kTopK], slots);
-    for (int i = 0; i < 4; ++i)
-        Duplicate(hist[i * (kHistWords / 4)], int32_t(0), kHistWords / 4);
-    PipeBarrier<PIPE_V>();
-    auto* h = reinterpret_cast<__ubuf__ int32_t*>(hist.GetPhyAddr());
+    Duplicate(hist, int32_t(0), kExperts);
     if (slots) {
-        SyncPipe<HardEvent::MTE2_V>();
-        asc_vf_call<CountVf>(dim3(kLanes), reinterpret_cast<__ubuf__ int64_t*>(ids.GetPhyAddr()), h, slots);
         PipeBarrier<PIPE_V>();
+        SyncPipe<HardEvent::MTE2_V>();
+        asc_vf_call<CountVf>(dim3(kThreads), reinterpret_cast<__ubuf__ int64_t*>(ids.GetPhyAddr()),
+                             reinterpret_cast<__ubuf__ int32_t*>(hist.GetPhyAddr()), slots);
     }
-    asc_vf_call<MergeVf>(dim3(128), h, reinterpret_cast<__ubuf__ int32_t*>(partial.GetPhyAddr()));
     SyncPipe<HardEvent::V_MTE3>();
-    DataCopy(blocks[core * kExperts], partial, kExperts);
+    DataCopy(blocks[core * kExperts], hist, kExperts);
+    SyncPipe<HardEvent::MTE3_MTE2>();
     SyncPipe<HardEvent::MTE3_S>();
     // Including empty blocks. dav-3510 has no host FFTS address.
     SyncAll<true>();
