@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import unittest
 
 import numpy as np
 import torch
@@ -45,9 +46,11 @@ def physical_oracle(logical):
 
 def payload(row, hidden):
     # Signatures encode the source, token and column with bounded exact BF16 values.
-    col = torch.arange(hidden)
-    row = row[:, None]
-    return (((row % 127 + col) % 13 + (row // 127 + col // 13) % 11) % 7 - 3).bfloat16()
+    # Six base-7 digits distinguish every EP8 source row. Each row contains
+    # repeated signatures so the full payload can be checked without large int64 tiles.
+    powers = torch.tensor([1, 7, 49, 343, 2401, 16807, 1, 49])
+    digits = ((row[:, None] // powers) % 7 - 3).bfloat16()
+    return digits.repeat(1, (hidden + 7) // 8)[:, :hidden].contiguous()
 
 
 def scales(rows, hidden):
@@ -90,6 +93,37 @@ def check(name, actual, expected):
         bad = value != expected
         first = tuple(torch.nonzero(bad)[0])
         raise AssertionError(f"{name}: {bad.sum()} mismatches, {first} {value[first]} != {expected[first]}")
+
+
+class RoutingChecks(unittest.TestCase):
+    """Device-independent cross-check of the per-rank acceptance oracle."""
+
+    def test_preserve_logical_hits(self):
+        for k in (8, 16):
+            for hot in (False, True):
+                ids = inputs(512, k, hot)
+                physical, gold = physical_oracle(ids)
+                self.assertEqual(bool(gold.cut), hot)
+                owner = physical // 9
+                local = physical % 9
+                replicas = np.array(gold.output[:8])
+                decoded = np.where(local == 8, replicas[owner], 8 * owner + local)
+                np.testing.assert_array_equal(np.where(physical < 0, -1, decoded), ids)
+                seen = 0
+                for rank in range(8):
+                    expanded, idx, w, counts, padded, mapping, rows = receive(physical, rank, 9, True, 128)
+                    valid = idx >= 0
+                    self.assertTrue(valid.any(1).all())
+                    self.assertEqual(len(expanded), int(padded.sum()))
+                    self.assertEqual(int((expanded >= 0).sum()), int(counts.sum()))
+                    check("expanded row", expanded[mapping[valid]], rows[:, None].expand_as(idx)[valid])
+                    check("gate", w[mapping[valid]], gate(rows, k)[valid])
+                    seen += int(counts.sum())
+                self.assertEqual(seen, int((ids >= 0).sum()))
+
+    def test_detect_corruption(self):
+        with self.assertRaisesRegex(AssertionError, "1 mismatches"):
+            check("corrupted", torch.tensor([2, 4]), torch.tensor([3, 4]))
 
 
 def run(args):
