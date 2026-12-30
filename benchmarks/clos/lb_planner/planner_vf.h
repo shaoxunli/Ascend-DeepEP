@@ -6,58 +6,35 @@ namespace lb {
 // UB offsets in int32 words. The last 2*ep words preceding Order are the
 // committed mapping and quota. The four trial columns are indexed by receiver.
 enum Offset : int {
-    Counts = 0, Load = Counts + kExperts, Capacity = Load + kRanks,
-    Expert = Capacity + kRanks, GroupMin = Expert + kRanks,
-    GroupMax = GroupMin + kLanes, Header = GroupMax + kLanes,
-    Masks = Header + 8, Output = Masks + kRows * kLanes,
-    Order = Output + 2 * kRanks, Before = Order + kRanks,
-    TrialId = Before + kRanks, TrialTake = TrialId + kRanks,
+    Counts = 0, Load = Counts + kExperts, Header = Load + kRanks,
+    Output = Header + 8, Order = Output + 2 * kRanks,
+    Before = Order + kRanks, TrialId = Before + kRanks, TrialTake = TrialId + kRanks,
     Stats = TrialTake + kRanks, Clock = Stats + kStatsWords, Words = Clock + kClockWords
 };
-constexpr int kInf = 0x7fffffff;
-constexpr int kExact = 1 << 29;
+
+// A validated histogram has fewer than 2^20 blocks. Nine low bits break rank
+// ties, bit 29 gives a full, exact match priority over any other full match.
+constexpr int kRankBits = 9;
 constexpr int kRankMask = kRanks - 1;
+constexpr int kExact = 1 << (20 + kRankBits);
+constexpr int kBias = 1 << 30;
+static_assert(kRanks == (1 << kRankBits));
 
 __simt_callee__ inline int Min(int a, int b) { return a < b ? a : b; }
 __simt_callee__ inline int Max(int a, int b) { return a > b ? a : b; }
-__simt_callee__ inline int Light(int load, int r) { return load * kRanks + r; }
 __simt_callee__ inline int Heavy(int load, int r) { return load * kRanks + kRankMask - r; }
-__simt_callee__ inline int RankOf(int key) { return kRankMask - (key & kRankMask); }
 
-// Nonzero 16-bit mask. Decode the lowest set bit without a divergent scan.
-__simt_callee__ inline int First(int mask)
-{
-    const int bit = mask & -mask;
-    return (bit & 0xaaaa ? 1 : 0) + (bit & 0xcccc ? 2 : 0) +
-           (bit & 0xf0f0 ? 4 : 0) + (bit & 0xff00 ? 8 : 0);
-}
-
-template <int EP>
-__simt_callee__ inline void RefreshExpert(__ubuf__ int* w, int r)
-{
-    constexpr int home = kExperts / EP;
-    int best = r * home;
-    int cap = w[Counts + best];
-    for (int j = 1; j < home; ++j) {
-        const int e = r * home + j;
-        const int n = w[Counts + e];
-        if (n > cap) {
-            cap = n;
-            best = e;
-        }
-    }
-    w[Capacity + r] = cap;
-    w[Expert + r] = best;
-}
+// Donors have positive keys, potential receivers negative keys, retired ranks
+// zero. Flip the rank bits and subtract the bias when a donor becomes light.
+__simt_callee__ inline int Light(int heavy) { return (heavy ^ kRankMask) - kBias; }
 
 template <int EP, bool Gate = false>
 __simt_callee__ inline void Initialize(__ubuf__ int* w, int bp)
 {
-    constexpr int size = EP / kLanes, home = kExperts / EP;
+    constexpr int home = kExperts / EP;
     const int lane = threadIdx.x;
-    int sum = 0, lo = kInf, hi = -1;
-    for (int j = 0; j < size; ++j) {
-        const int r = lane * size + j;
+    int sum = 0, high = 0;
+    for (int r = lane; r < EP; r += kLanes) {
         int load = 0;
         for (int k = 0; k < home; ++k) {
             const int e = r * home + k;
@@ -65,16 +42,14 @@ __simt_callee__ inline void Initialize(__ubuf__ int* w, int bp)
             w[Counts + e] = blocks;
             load += blocks;
         }
-        if constexpr (!Gate) RefreshExpert<EP>(w, r);
         w[Load + r] = load;
         sum += load;
-        lo = Min(lo, Light(load, r));
-        hi = Max(hi, Heavy(load, r));
+        high = Max(high, load);
     }
     const int total = asc_reduce_add(sum);
-    const int peak = asc_reduce_max(hi) / kRanks;
+    const int peak = asc_reduce_max(high);
     const int lower = (total + EP - 1) / EP;
-    const int initial = lower + (lower * bp) / 10000;
+    const int initial = lower + lower * bp / 10000;
     if (lane == 0) {
         w[Header] = initial;
         w[Header + 1] = total;
@@ -84,7 +59,6 @@ __simt_callee__ inline void Initialize(__ubuf__ int* w, int bp)
         if (lane >= 3 && lane < 8) w[Header + lane] = lane == 3 && peak > initial;
         asc_syncthreads();
         if (peak <= initial) return;
-        for (int j = 0; j < size; ++j) RefreshExpert<EP>(w, lane * size + j);
     }
     for (int r = lane; r < kRanks; r += kLanes) {
         w[Order + r] = 0;
@@ -92,235 +66,227 @@ __simt_callee__ inline void Initialize(__ubuf__ int* w, int bp)
         w[TrialId + r] = -1;
         w[TrialTake + r] = 0;
     }
-    w[GroupMin + lane] = lo;
-    w[GroupMax + lane] = hi;
     if (lane < kStatsWords) w[Stats + lane] = 0;
     asc_syncthreads();
 }
 
-// One writer per group column. Rows refer to absolute loads throughout the call.
-template <int EP>
-__simt_callee__ inline void Mark(__ubuf__ int* w, int r, int load, int initial, bool add)
+// Only the lane owning this rank ever reads or updates its expert counts.
+// The low four bits favor the lowest local expert on a tie (at most 16).
+template <int Home>
+__simt_callee__ inline int LargestExpert(const __ubuf__ int* w, int rank)
 {
-    constexpr int size = EP / kLanes;
-    const int row = load - initial - 1;
-    if (row < 0 || row >= kRows) return;
-    const int offset = Masks + row * kLanes + r / size;
-    const int bit = 1 << (r % size);
-    w[offset] = add ? w[offset] | bit : w[offset] & ~bit;
-}
-
-template <int EP>
-__simt_callee__ inline void BuildIndex(__ubuf__ int* w)
-{
-    constexpr int size = EP / kLanes;
-    const int lane = threadIdx.x, initial = w[Header];
-    if (w[Header + 2] <= initial) return;
-    for (int j = 0; j < size; ++j) {
-        const int r = lane * size + j;
-        Mark<EP>(w, r, w[Load + r], initial, true);
-    }
-}
-
-struct Candidate {
-    int priority;  // 2 * take + exact. In capacity order this is 2 * capacity.
-    int tie;       // load descending, rank ascending
-};
-
-__simt_callee__ inline Candidate ScoreRank(const __ubuf__ int* w, int r, int target, int gap, bool capacity_order)
-{
-    const int load = w[Load + r];
-    if (load <= target) return {0, -1};
-    const int cap = w[Capacity + r];
-    const int take = capacity_order ? cap : Min(cap, gap);
-    const int key = 2 * take + int(!capacity_order && take == gap && load - target == gap);
-    return {key, Heavy(load, r)};
-}
-
-template <int EP>
-__simt_callee__ inline Candidate CompareGroup(const __ubuf__ int* w, int target, int gap)
-{
-    constexpr int size = EP / kLanes;
-    Candidate best{0, -1};
-    for (int j = 0; j < size; ++j) {
-        const int r = int(threadIdx.x) * size + j;
-        const Candidate cur = ScoreRank(w, r, target, gap, false);
-        if (cur.priority > best.priority || (cur.priority == best.priority && cur.tie > best.tie)) best = cur;
-    }
+    static_assert(Home <= 16);
+    const int base = rank * Home;
+    int best = 0;
+#pragma unroll
+    for (int j = 0; j < Home; ++j)
+        best = Max(best, (w[Counts + base + j] << 4) | (15 - j));
     return best;
 }
 
-__simt_callee__ inline Candidate ReduceCandidate(Candidate candidate)
+// A full transfer always wins. Among full transfers prefer exact surplus,
+// then load and rank. Only if nobody fills the gap do we rank by capacity.
+template <int Size>
+__simt_callee__ inline int SelectDonor(const int (&state)[Size], const int (&capacity)[Size],
+                                      int need, int& take)
 {
-    const int key = asc_reduce_max(candidate.priority);
-    const int tie = asc_reduce_max(candidate.priority == key ? candidate.tie : -1);
-    return {key, tie};
-}
-
-__simt_callee__ inline int Winner(Candidate candidate)
-{
-    const int tie = ReduceCandidate(candidate).tie;
-    return tie < 0 ? -1 : RankOf(tie);
-}
-
-// Each rank of the changed group gets one lane. All 32 lanes participate in
-// both reductions, even for EP64 where only the first two read UB.
-template <int EP>
-__simt_callee__ inline Candidate RescoreGroup(const __ubuf__ int* w, int group, int target, int gap, bool partial)
-{
-    constexpr int size = EP / kLanes;
-    const int lane = threadIdx.x;
-    Candidate local{0, -1};
-    if (lane < size) local = ScoreRank(w, group * size + lane, target, gap, partial);
-    return ReduceCandidate(local);
-}
-
-template <int EP>
-__simt_callee__ inline int IndexedKey(const __ubuf__ int* w, int row, int gap, int heaviest)
-{
-    constexpr int size = EP / kLanes;
-    const int lane = threadIdx.x;
-    int mask = w[Masks + row * kLanes + lane];
-    // For two home experts, max(a,b) >= ceil((target + gap)/2) >= gap.
-    // For more experts verify the actual capacity of every possible exact hit.
-    while (mask != 0) {
-        const int r = lane * size + First(mask);
-        if (EP == kRanks || w[Capacity + r] >= gap) return kExact + kRankMask - r;
-        mask &= mask - 1;
+    int full = 0;
+#pragma unroll
+    for (int i = 0; i < Size; ++i) {
+        const int key = state[i];
+        const int cap = capacity[i] >> 4;
+        const int priority = key | ((key >> kRankBits) == need ? kExact : 0);
+        full = Max(full, cap >= take ? priority : 0);
     }
-    return heaviest;
+    const int winner = asc_reduce_max(full);
+    if (winner) return winner & (kExact - 1);
+
+    int best = 0;
+#pragma unroll
+    for (int i = 0; i < Size; ++i) best = Max(best, capacity[i] >> 4);
+    take = asc_reduce_max(best);
+    int tie = 0;
+#pragma unroll
+    for (int i = 0; i < Size; ++i)
+        tie = Max(tie, (capacity[i] >> 4) == take ? state[i] : 0);
+    return asc_reduce_max(tie);
 }
 
-// Only two groups change. Each half-warp rebuilds one extremum. A retired
-// receiver's old heavy key is below target and can never win over a donor.
-template <int EP>
-__simt_callee__ inline void RefreshGroups(__ubuf__ int* w, int dst, int donor, int remaining,
-                                         int& lo, int& hi)
+// With two experts, load >= 2*gap-1 implies enough capacity. In particular,
+// an exact match (load == target+gap) can always fill the gap.
+template <int Size>
+__simt_callee__ inline int SelectTwoExpertDonor(__ubuf__ int* w, const int (&state)[Size], int (&scores)[Size],
+                                     int heavy, int need, int gap, int previous_gap, int& bound, int& take)
 {
-    constexpr int size = EP / kLanes;
-    const int lane = threadIdx.x;
-    const int g0 = dst / size, g1 = donor / size;
-    const int r = (lane < 16 ? g0 : g1) * size + lane % 16;
-    const int load = lane % 16 < size ? w[Load + r] : -1;
-    const int new_min = asc_reduce_min(lane < 16 && load >= 0 ? Light(load, r) : kInf);
-    const int new_max = asc_reduce_max(lane >= 16 && load >= 0 ? Heavy(load, r) : -1);
-    if (lane == g0) lo = new_min;
-    if (lane == g1) {
-        lo = Min(lo, Light(remaining, donor));
-        hi = new_max;
+    const int top = heavy >> kRankBits;
+    const bool reuse = bound > 0 && previous_gap == gap;
+    const int previous = bound;
+    bound = 0;
+    if (top >= 2 * gap - 1) {
+        if (top <= need) return heavy;
+        int match = 0;
+#pragma unroll
+        for (int i = Size - 1; i >= 0; --i)
+            if ((state[i] >> kRankBits) == need) match = state[i];
+        const int hit = asc_reduce_max(match);
+        return hit ? hit : heavy;
     }
+
+    // Here every winner stops being a donor: remaining <= floor(top/2)
+    // or remaining == load-gap < gap. With unchanged gap and target, reuse
+    // all scores below the last winner. The key includes a unique rank.
+    int best = 0;
+    if (gap <= 1024) {
+        // load < 2048, so load and rank together fit in 20 bits.
+        if (reuse) {
+#pragma unroll
+            for (int i = 0; i < Size; ++i)
+                best = Max(best, scores[i] < previous ? scores[i] : 0);
+        } else {
+#pragma unroll
+            for (int i = 0; i < Size; ++i) {
+                const int first = w[Counts + 2 * (i * kLanes + threadIdx.x)];
+                const int cap = Max(first, (state[i] >> kRankBits) - first);
+                scores[i] = state[i] > 0 ? (Min(cap, gap) << 20) | state[i] : 0;
+                best = Max(best, scores[i]);
+            }
+        }
+        bound = asc_reduce_max(best);
+        take = bound >> 20;
+        return bound & ((1 << 20) - 1);
+    }
+
+    // Wide gaps cannot use the packed score. Reduce the two fields separately.
+    int tie = 0;
+#pragma unroll
+    for (int i = 0; i < Size; ++i) {
+        const int first = w[Counts + 2 * (i * kLanes + threadIdx.x)];
+        const int cap = Max(first, (state[i] >> kRankBits) - first);
+        const int amount = state[i] > 0 ? Min(cap, gap) : 0;
+        if (amount > best || (amount == best && state[i] > tie)) tie = state[i];
+        best = Max(best, amount);
+    }
+    take = asc_reduce_max(best);
+    return asc_reduce_max(best == take ? tie : 0);
 }
 
 template <int EP, bool Trace>
 __simt_callee__ inline void Search(__ubuf__ int* w)
 {
-    constexpr int size = EP / kLanes;
+    constexpr int size = EP / kLanes, home = kExperts / EP;
+    static_assert(EP % kLanes == 0 && kExperts % EP == 0);
     const int lane = threadIdx.x, initial = w[Header];
-    int target = initial, slack = target * EP - w[Header + 1];
-    int lo = w[GroupMin + lane], hi = w[GroupMax + lane];
-    int left = EP, queries = 0, exact = 0, direct = 0, hits = 0, short_hits = 0, scans = 0, raises = 0;
-    int dirty = -1, last_target = -1, last_gap = -1;
-    bool partial = false;
-    Candidate saved{0, -1};
-    if (w[Header + 2] > initial) {
-        while (left > 1) {
-            ++queries;
-            const int light = asc_reduce_min(lo);
-            const int dst = light & kRankMask;
-            const int gap = target - light / kRanks;
-            if (gap <= 0) break;
-
-            int donor = -1;
-            bool cache_valid = false;
-            if (dirty >= 0 && (partial || (last_target == target && last_gap == gap))) {
-                // With a partial winner every previous candidate was too small.
-                // Old, now ineligible heads are upper bounds. Accept the winner
-                // only if it remains eligible and nobody can now fill the gap.
-                const Candidate replacement = RescoreGroup<EP>(w, dirty, target, gap, partial);
-                if (lane == dirty) saved = replacement;
-                const int best = Winner(saved);
-                if (best >= 0 && w[Load + best] > target && (!partial || w[Capacity + best] < gap)) {
-                    donor = best;
-                    cache_valid = true;
-                    if (partial) ++short_hits;
-                    else ++hits;
-                }
-            }
-
-            const int row = target + gap - initial - 1;
-            if (donor < 0 && row >= 0 && row < kRows) {
-                const int key = asc_reduce_max(IndexedKey<EP>(w, row, gap, hi));
-                if (key < kExact && (key < 0 || key / kRanks <= target)) break;
-                const int best = RankOf(key);
-                if (key >= kExact) {
-                    donor = best;
-                    ++exact;
-                } else if (w[Capacity + best] >= gap) {
-                    donor = best;
-                    ++direct;
-                }
-            }
-            if (donor < 0) {
-                saved = CompareGroup<EP>(w, target, gap);
-                donor = Winner(saved);
-                if (donor < 0) break;
-                ++scans;
-                cache_valid = true;
-            }
-
-            const int before = w[Load + donor];
-            const int cap = w[Capacity + donor];
-            const int take = Min(cap, gap);
-            const int remaining = before - take;
-            const int received = target - gap + take;
-            const int e = w[Expert + donor];
-            dirty = cache_valid ? donor / size : -1;
-            partial = cache_valid && take < gap;
-            last_gap = gap;
-            last_target = target;
-            --left;
-            slack -= gap - take;
-            if (slack < 0) {
-                const int delta = (-slack + left - 1) / left;
-                target += delta;
-                slack += delta * left;
-                ++raises;
-            }
-            // Finish all cross-lane reads before updating shared UB state.
-            asc_syncthreads();
-            if (lane == donor / size) {
-                Mark<EP>(w, donor, before, initial, false);
-                w[Load + donor] = remaining;
-                // The target never decreases. A donor at or below it can
-                // still receive later, but its expert state is never used again.
-                if (remaining > target) {
-                    if constexpr (kExperts / EP == 2) {
-                        // The other expert owns the entire complement. Counts
-                        // is no longer needed after Initialize for this shape.
-                        const int other = before - cap;
-                        const int updated = cap - take;
-                        const bool swap = other > updated || (other == updated && (e & 1));
-                        w[Capacity + donor] = Max(updated, other);
-                        w[Expert + donor] = e ^ int(swap);
-                    } else {
-                        w[Counts + e] = cap - take;
-                        RefreshExpert<EP>(w, donor);
-                    }
-                    Mark<EP>(w, donor, remaining, initial, true);
-                }
-            }
-            if (lane == dst / size) {
-                // Negative encoding retains the final load but removes this
-                // receiver from every future election, even for an empty rank.
-                w[Load + dst] = ~received;
-                w[Order + dst] = EP - left;
-                w[Before + dst] = before;
-                w[TrialId + dst] = e;
-                w[TrialTake + dst] = take;
-            }
-            asc_syncthreads();
-            RefreshGroups<EP>(w, dst, donor, remaining, lo, hi);
+    int target = initial, slack = initial * EP - w[Header + 1];
+    int left = EP, previous_gap = -1, bound = 0;
+    int queries = 0, exact = 0, direct = 0, hits = 0, raises = 0;
+    // Lane i owns ranks i, i+32, ... throughout. With >2 experts, capacity
+    // stores (blocks, local expert) and is zero for all non-donors. With
+    // two experts the counts are complementary and the array caches scores.
+    int state[size], capacity[size] = {};
+#pragma unroll
+    for (int i = 0; i < size; ++i) {
+        const int r = i * kLanes + lane;
+        const int load = w[Load + r];
+        const int key = Heavy(load, r);
+        state[i] = load > target ? key : Light(key);
+        if constexpr (home > 2) capacity[i] = load > target ? LargestExpert<home>(w, r) : 0;
+    }
+    // A donor's lane may now write the final load of a different lane's receiver.
+    asc_syncthreads();
+#pragma unroll 1
+    while (left > 1) {
+        ++queries;
+        int low = 0, high = 0;
+#pragma unroll
+        for (int i = 0; i < size; ++i) {
+            low = Min(low, state[i]);
+            if constexpr (home == 2 || Trace) high = Max(high, state[i]);
         }
+        const int light = asc_reduce_min(low);
+        // With more than two experts the full-match reduction elects the
+        // donor directly. Only the diagnostic classification needs 'heavy'.
+        const int heavy = (home == 2 || Trace) ? asc_reduce_max(high) : 0;
+        const int gap = target - ((light + kBias) >> kRankBits);
+        if (gap <= 0 || (home == 2 && !heavy)) break;
+        const int dst = light & kRankMask;
+        const int need = target + gap;
+        int take = gap, key;
+        if constexpr (home == 2) {
+            if constexpr (Trace) hits += bound > 0 && previous_gap == gap;
+            key = SelectTwoExpertDonor(w, state, capacity, heavy, need, gap, previous_gap, bound, take);
+            previous_gap = gap;
+        } else {
+            key = SelectDonor(state, capacity, need, take);
+            if (!take) break;
+        }
+        const int donor = kRankMask - (key & kRankMask);
+        const int before = key >> kRankBits;
+        const int remaining = before - take;
+        const int received = target - gap + take;
+        if constexpr (Trace) {
+            const bool match = before == need && take == gap;
+            exact += match;
+            direct += !match && key == heavy && take == gap && !(home == 2 && before < 2 * gap - 1);
+        }
+
+        --left;
+        int updated = 0;
+        if (donor % kLanes == lane) {
+            int expert;
+            if constexpr (home == 2) {
+                // Store only the first count. The second is its complement.
+                const int first = w[Counts + 2 * donor];
+                const bool choose_first = 2 * first >= before;
+                expert = 2 * donor + int(!choose_first);
+                w[Counts + 2 * donor] = choose_first ? first - take : first;
+            } else {
+                int choice = 0;
+#pragma unroll
+                for (int i = 0; i < size; ++i)
+                    if (state[i] == key) choice = capacity[i];
+                expert = donor * home + 15 - (choice & 15);
+                if (remaining > target) {
+                    w[Counts + expert] -= take;
+                    updated = LargestExpert<home>(w, donor);
+                }
+            }
+            w[Load + dst] = ~received;
+            w[Order + dst] = EP - left;
+            w[Before + dst] = before;
+            w[TrialId + dst] = expert;
+            w[TrialTake + dst] = take;
+        }
+
+        const int raw = key - (take << kRankBits);
+        const int next = remaining > target ? raw : Light(raw);
+#pragma unroll
+        for (int i = 0; i < size; ++i) {
+            const int old = state[i];
+            if constexpr (home > 2) {
+                if (old == key) capacity[i] = updated;
+            }
+            state[i] = old == light ? 0 : (old == key ? next : old);
+        }
+        slack -= gap - take;
+        if (slack < 0) {
+            const int delta = (-slack + left - 1) / left;
+            target += delta;
+            slack += delta * left;
+            bound = 0;
+            ++raises;
+#pragma unroll
+            for (int i = 0; i < size; ++i)
+                if (state[i] > 0 && (state[i] >> kRankBits) <= target) {
+                    state[i] = Light(state[i]);
+                    if constexpr (home > 2) capacity[i] = 0;
+                }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < size; ++i) {
+        const int key = state[i];
+        if (key) w[Load + i * kLanes + lane] = (key < 0 ? key + kBias : key) >> kRankBits;
     }
     if constexpr (Trace) {
         if (lane == 0) {
@@ -329,13 +295,13 @@ __simt_callee__ inline void Search(__ubuf__ int* w)
             w[Stats + 2] = exact;
             w[Stats + 3] = direct;
             w[Stats + 4] = hits;
-            w[Stats + 5] = short_hits;
-            w[Stats + 6] = scans;
+            w[Stats + 6] = EP - left - exact - direct - hits;
             w[Stats + 7] = raises;
             w[Stats + 8] = initial;
             w[Stats + 9] = target;
         }
     }
+    asc_syncthreads();
 }
 
 template <int EP, bool Trace>

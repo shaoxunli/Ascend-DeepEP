@@ -72,6 +72,12 @@ def edges(ep):
     # and both former donors become receivers while the other donors stay live.
     ranks = [[0, 0]] * 2 + [[5, 5]] * (ep - 7) + [[7, 7]] * 5
     yield "donor_to_receiver", 0, [b * ALIGN for r in ranks for b in r + [0] * (home - 2)]
+    if home > 2:
+        # R0's surplus matches the ten-block gap exactly. Its largest expert
+        # can only contribute five. R1 either fills the gap or wins on capacity.
+        for name, donor in (("capacity_full", [10, 3, 3, 2]), ("capacity_partial", [9, 3, 3, 3])):
+            ranks = [[5, 5, 5, 5], donor, [0], [2]] + [[10]] * (ep - 4)
+            yield name, 0, [b * ALIGN for r in ranks for b in r + [0] * (home - len(r))]
     if ep == 512:
         # The first transfer changes (9, 17) to (9, 9). Pick expert 0 on the
         # tie, then switch back to expert 1 when the next five blocks leave.

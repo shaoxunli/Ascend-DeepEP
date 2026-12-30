@@ -9,7 +9,7 @@ import statistics
 import time
 
 import numpy as np
-from cpu import expected, make_case, verify
+from cpu import expected, make_case, split_case, verify
 from pipeline import controls
 from workloads import DISTRIBUTIONS, EPS, synthetic
 
@@ -65,6 +65,8 @@ def cases(ep,args):
         for name,index,counts in synthetic(ep,k,count):
             yield make_case(ep,name,index,counts,choose="replica" if index%4==3 else None)
     if args.edge:
+        for num_split in (1, 2):
+            yield split_case(ep, num_split)
         for n in (0,1,31,249,8191):
             name,index,counts = next(controls(ep,1))
             yield make_case(ep,"short",n,counts,short=n)

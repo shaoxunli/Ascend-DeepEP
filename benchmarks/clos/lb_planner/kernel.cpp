@@ -24,15 +24,12 @@ __simt_vf__ __launch_bounds__(32) inline void PlanVf(__ubuf__ int* w, int bp)
             return;
         }
     }
-    BuildIndex<EP>(w);
     Search<EP, false>(w);
     Commit<EP, false>(w);
 }
 
 template <int EP>
 __simt_vf__ __launch_bounds__(32) inline void InitVf(__ubuf__ int* w, int bp) { Initialize<EP>(w, bp); }
-template <int EP>
-__simt_vf__ __launch_bounds__(32) inline void IndexVf(__ubuf__ int* w) { BuildIndex<EP>(w); }
 template <int EP>
 __simt_vf__ __launch_bounds__(32) inline void SearchVf(__ubuf__ int* w) { Search<EP, true>(w); }
 template <int EP>
@@ -43,15 +40,6 @@ __aicore__ inline void Fence()
 {
     SetFlag<Event>(EVENT_ID0);
     WaitFlag<Event>(EVENT_ID0);
-}
-
-__aicore__ inline void ClearIndex(LocalTensor<int32_t> local)
-{
-    // Two disjoint, aligned regions, each below 255 vector repeats.
-    constexpr int half_words = (kRows * kLanes) / 2;
-    Duplicate(local[Masks], int32_t(0), half_words);
-    Duplicate(local[Masks + half_words], int32_t(0), half_words);
-    PipeBarrier<PIPE_V>();
 }
 
 template <int EP, bool Trace, bool Gate = false>
@@ -67,7 +55,6 @@ __aicore__ inline void Run(int bp, GM_ADDR input, GM_ADDR output)
     dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(output));
     if constexpr (!Trace) {
         DataCopy(local, src, kExperts);
-        ClearIndex(local);
         Fence<HardEvent::MTE2_V>();
         asc_vf_call<PlanVf<EP, Gate>>(dim3(kLanes), w, bp);
         Fence<HardEvent::V_MTE3>();
@@ -85,11 +72,8 @@ __aicore__ inline void Run(int bp, GM_ADDR input, GM_ADDR output)
         asc_vf_call<InitVf<EP>>(dim3(kLanes), w, bp);
         Fence<HardEvent::V_S>();
         const uint64_t t2 = GetSystemCycle();
-        Fence<HardEvent::S_V>();
-        ClearIndex(local);
-        asc_vf_call<IndexVf<EP>>(dim3(kLanes), w);
-        Fence<HardEvent::V_S>();
-        const uint64_t t3 = GetSystemCycle();
+        // Preserve the trace ABI. No separate index construction remains.
+        const uint64_t t3 = t2;
         Fence<HardEvent::S_V>();
         asc_vf_call<SearchVf<EP>>(dim3(kLanes), w);
         Fence<HardEvent::V_S>();

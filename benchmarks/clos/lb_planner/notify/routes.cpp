@@ -3,6 +3,7 @@
 #include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_functions.h"
 #include "simt_api/device_sync_functions.h"
+#include "simt_api/device_warp_functions.h"
 #include "kernels/common/ub_workspace.h"
 #include "notify.h"
 
@@ -46,6 +47,49 @@ __simt_callee__ inline int Owner(const __ubuf__ int32_t* w, int e, int ordinal, 
     return -1;
 }
 
+// Exactly one expert has two or more owners in this AIV. The 64 warp
+// ballots are ordered by flattened token/TopK position, even on short tails.
+// Reuse the first 128 words of the otherwise idle multi-expert stripe table.
+__simt_callee__ inline void MapSingleSplit(__ubuf__ int64_t* ids, __ubuf__ int32_t* w,
+                                          int slots, int ep, int home)
+{
+    constexpr int threads = 256, groups = kSlots / kLanes;
+    static_assert(kSlots % threads == 0 && groups == 2 * kLanes && Stripes + 2 * groups <= End);
+    const int tid = threadIdx.x, lane = tid % kLanes;
+    auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(w + Stripes);
+    auto* offsets = w + Stripes + groups;
+    for (int i = tid; i < kSlots; i += threads) {
+        const int e = i < slots ? int(ids[i]) : -1;
+        const uint32_t hits = asc_ballot(e >= 0 && w[Fixed + e] < 0);
+        if (lane == 0) masks[i / kLanes] = hits;
+    }
+    asc_syncthreads();
+    if (tid < kLanes) {
+        const int first = __popc(masks[2*tid]);
+        const int local = first + __popc(masks[2*tid + 1]);
+        int sum = local;
+#pragma unroll
+        for (int step = 1; step < kLanes; step *= 2) {
+            const int extra = asc_shfl_up(sum, step, kLanes);
+            if (tid >= step) sum += extra;
+        }
+        offsets[2*tid] = sum - local;
+        offsets[2*tid + 1] = sum - local + first;
+    }
+    asc_syncthreads();
+    for (int i = tid; i < slots; i += threads) {
+        const int e = int(ids[i]);
+        if (e < 0) continue;
+        int slot = w[Fixed + e];
+        if (slot < 0) {
+            const int group = i / kLanes;
+            const int pos = offsets[group] + __popc(masks[group] & ((1U << lane) - 1));
+            slot = Owner(w, e, w[Source + e] + w[Block + e] + pos, ep, home);
+        }
+        ids[i] = slot;
+    }
+}
+
 __simt_vf__ __launch_bounds__(256) void MapVf(
     __ubuf__ int64_t* ids, __ubuf__ int32_t* w, __gm__ Notify* result,
     int slots, int ep, int rank, int core)
@@ -86,6 +130,8 @@ __simt_vf__ __launch_bounds__(256) void MapVf(
                 const int e = int(ids[i]);
                 if (e >= 0) ids[i] = w[Fixed + e];
             }
+        } else if (w[Split] == 1) {
+            MapSingleSplit(ids, w, slots, ep, home);
         } else {
             if (tid < kStripes) {
                 for (int i = tid*kWidth; i < (tid+1)*kWidth && i < slots; ++i) {
@@ -124,6 +170,15 @@ __simt_vf__ __launch_bounds__(256) void MapVf(
             if (e >= 0) ids[i] = e + e / home;
         }
     }
+    // All lanes of warp 0 contribute, including those past the last full
+    // group. Replica intervals follow destination rank, not selection order.
+    int previous_blocks = 0;
+    if (core == 0 && tid < kLanes && active && w[Plan + rank] >= 0) {
+        const int expert = w[Plan + rank];
+        for (int r = tid; r < rank; r += kLanes)
+            if (w[Plan + r] == expert) previous_blocks += w[Plan + ep + r];
+        previous_blocks = asc_reduce_add(previous_blocks);
+    }
     if (core == 0 && tid == 0) {
         int prefix = 0;
         for (int j = 0; j <= home; ++j) {
@@ -132,9 +187,8 @@ __simt_vf__ __launch_bounds__(256) void MapVf(
                 int e = rank * home + j;
                 n = w[Global + e] - (active ? w[Moved + e] : 0);
             } else if (active && w[Plan + rank] >= 0) {
-                int e = w[Plan + rank], left = w[Global + e];
-                for (int r = 0; r < rank; ++r)
-                    if (w[Plan + r] == e) left -= w[Plan + ep + r] * kAlign;
+                const int e = w[Plan + rank];
+                const int left = w[Global + e] - previous_blocks * kAlign;
                 int capacity = w[Plan + ep + rank] * kAlign;
                 n = left < capacity ? left : capacity;
             }
@@ -151,9 +205,6 @@ __simt_vf__ __launch_bounds__(256) void MaskVf(const __ubuf__ int64_t* ids, __ub
                                                int tokens, int ep)
 {
     const int tid = threadIdx.x;
-    auto* words = reinterpret_cast<__ubuf__ uint32_t*>(mask);
-    for (int j = tid; j < tokens*ep/4; j += 256) words[j] = 0;
-    asc_syncthreads();
     if (tid < tokens) {
         for (int i = 0; i < kTopK; ++i) {
             int slot = int(ids[tid*kTopK + i]);
@@ -209,6 +260,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void clos_lb_rout
     auto* scratch = reinterpret_cast<__ubuf__ int32_t*>(w.GetPhyAddr());
     asc_vf_call<MapVf>(dim3(256), x, scratch, &a->result, tokens*kTopK, p.ep, p.rank, core);
     if (tokens) {
+        PipeBarrier<PIPE_V>();
+        // MapVf is done with scratch. Clear just the rank mask, in chunks
+        // of at most 128 vector repeats, before its per-token SIMT scatter.
+        const int words = tokens * p.ep / sizeof(int32_t);
+        for (int i = 0; i < words; i += 8192)
+            Duplicate(w[i], int32_t(0), words - i < 8192 ? words - i : 8192);
         PipeBarrier<PIPE_V>();
         asc_vf_call<MaskVf>(dim3(256), x, reinterpret_cast<__ubuf__ uint8_t*>(scratch), tokens, p.ep);
         Edge<HardEvent::V_MTE3>();

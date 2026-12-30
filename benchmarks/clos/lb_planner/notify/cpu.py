@@ -55,7 +55,6 @@ def channels(mask):
 
 def make_case(ep, name, index, counts, bp=100, short=None, choose=None):
     rank, topk, table = make_batch(ep, name, index, counts)
-    rng = np.random.default_rng(4997 + index + 17*ep)
     if short is not None:
         # Boundary cases include partially or fully masked rows, uneven channels and zero senders.
         rank = ep-1
@@ -65,8 +64,27 @@ def make_case(ep, name, index, counts, bp=100, short=None, choose=None):
         table[:] = 0
         table[rank] = np.bincount(topk[topk>=0], minlength=EXPERTS)
         counts = table.sum(0).tolist()
+    return _case(ep, name, index, rank, topk, table, counts, bp, choose == "replica" and short is None)
+
+
+def split_case(ep, num_split):
+    """Force one or two owners' boundaries inside the same AIV, with masked lanes."""
+    rank = ep - 1
+    topk = np.full((TOKENS - 1, K), -1, dtype=np.int64)
+    # Even with two hot experts the total is 60 blocks, below the smallest EP.
+    # A one-block quota splits each expert after row 127 in the first 255-row tile.
+    rows = np.arange(30 * ALIGN - 1)
+    for j in range(num_split):
+        topk[rows, (rows + j) % K] = j * (EXPERTS // ep)
+    table = np.zeros((ep, EXPERTS), dtype=np.int32)
+    table[rank] = np.bincount(topk[topk >= 0], minlength=EXPERTS)
+    return _case(ep, "split", num_split, rank, topk, table, table[rank].tolist(), 100, False)
+
+
+def _case(ep, name, index, rank, topk, table, counts, bp, select_replica):
+    rng = np.random.default_rng(4997 + index + 17*ep)
     plan = reference(counts, ep, bp)
-    if choose == "replica" and plan.cut and short is None:
+    if select_replica and plan.cut:
         rank = next(d for d,e in enumerate(plan.output[:ep]) if e >= 0)
         perm = rng.permutation(EXPERTS)
         topk = np.repeat(perm, table[rank,perm]).reshape(K,TOKENS).T.copy().astype(np.int64)

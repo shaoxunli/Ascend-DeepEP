@@ -37,6 +37,15 @@ class PlannerChecks(unittest.TestCase):
                     (ep - 4, 14, (ep - 2) * home, 4),
                 ])
 
+    def test_exact_surplus_requires_enough_capacity(self):
+        for ep in (64, 128, 256):
+            cases = {name: counts for name, _, counts in edges(ep)}
+            for name, take in (("capacity_full", 10), ("capacity_partial", 9)):
+                with self.subTest(ep=ep, workload=name):
+                    plan = reference(cases[name], ep, 100)
+                    self.assertEqual(plan.initial_target, 10)
+                    self.assertEqual(plan.records[0], (2, 18, EXPERTS // ep, take))
+
     def test_two_expert_tie(self):
         counts = next(x for name, _, x in edges(512) if name == "expert_tie")
         plan = reference(counts, 512, 0)

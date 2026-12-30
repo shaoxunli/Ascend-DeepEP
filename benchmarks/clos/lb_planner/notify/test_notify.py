@@ -3,12 +3,26 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from cpu import assigned, channels, expected, make_case, rewrite, verify
+from cpu import assigned, channels, expected, make_case, rewrite, split_case, verify
 from pipeline import controls
 from workloads import EXPERTS, synthetic
 
 
 class NotifyChecks(unittest.TestCase):
+    def test_single_and_multiple_splits_in_first_tile(self):
+        for ep in (64, 128, 256, 512):
+            for n in (1, 2):
+                with self.subTest(ep=ep, num_split=n):
+                    c = split_case(ep, n)
+                    logical, physical = c["topk"][:255], c["physical"][:255]
+                    np.testing.assert_array_equal(logical < 0, physical < 0)
+                    for e in range(0, n * (EXPERTS // ep), EXPERTS // ep):
+                        slots = physical[logical == e]
+                        self.assertEqual(len(slots), 255)
+                        self.assertNotEqual(slots[127], slots[128])
+                        self.assertTrue(np.all(slots[:128] == slots[0]))
+                        self.assertTrue(np.all(slots[128:] == slots[-1]))
+
     def test_split_order_clipped_last_block_and_cross_source(self):
         ep = 64
         counts = [0]*EXPERTS
