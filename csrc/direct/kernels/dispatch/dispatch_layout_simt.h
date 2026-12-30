@@ -4,27 +4,23 @@
 #include "common/platform.h"
 #include "common/types.h"
 #include "kernels/dispatch/dispatch_diagnostics.h"
+#include "simt_api/device_atomic_functions.h"
 
 namespace ascend_deepep {
 // These VFs deliberately accept UB pointers only. All GM movement belongs to
 // AIV DMA; even partial-count reduction never gathers GM from SIMT threads.
-__simt_vf__ __launch_bounds__(128) inline void LayoutInitHistogramVf(__ubuf__ int32_t* histogram, uint32_t lanes,
-                                                                     uint32_t columns)
+__simt_vf__ __launch_bounds__(128) inline void LayoutInitHistogramVf(__ubuf__ int32_t* histogram, uint32_t columns)
 {
-    for (uint32_t i = threadIdx.x; i < lanes * columns; i += 128) histogram[i] = 0;
+    for (uint32_t i = threadIdx.x; i < columns; i += 128) histogram[i] = 0;
 }
 
 __simt_vf__ __launch_bounds__(128) inline void LayoutRoutesVf(const __ubuf__ topk_idx_t* topk, __ubuf__ uint8_t* mask,
                                                               __ubuf__ int32_t* histogram, uint32_t tokens, uint32_t k,
-                                                              uint32_t world, uint32_t experts, uint32_t rank_stride,
-                                                              uint32_t columns, uint32_t lanes)
+                                                              uint32_t world, uint32_t experts, uint32_t rank_stride)
 {
-    const uint32_t lane = threadIdx.x;
-    if (lane >= lanes) return;
-    auto* counts = histogram + lane * columns;
-    for (uint32_t t = lane; t < tokens; t += lanes) {
+    // A thread owns the whole token row. Only the counts are shared across rows.
+    for (uint32_t t = threadIdx.x; t < tokens; t += 128) {
         auto* row = mask + t * world;
-        for (uint32_t p = 0; p < world; ++p) row[p] = 0;
         for (uint32_t j = 0; j < k; ++j) {
             const auto e = topk[t * k + j];
             if (e == -1) continue;
@@ -34,11 +30,11 @@ __simt_vf__ __launch_bounds__(128) inline void LayoutRoutesVf(const __ubuf__ top
                 return;
             }
             const uint32_t expert = uint32_t(e);
-            ++counts[rank_stride + expert];
+            asc_atomic_add(histogram + rank_stride + expert, 1);
             const uint32_t peer = expert / (experts / world);
             if (!row[peer]) {
                 row[peer] = 1;
-                ++counts[peer];
+                asc_atomic_add(histogram + peer, 1);
             }
         }
     }
@@ -68,9 +64,8 @@ __aicore__ inline void BuildSimtLayoutPartials(Resource& resource, GM_ADDR topk_
         return;
     }
     auto histogram = resource.template GetBufferByByte<int32_t>(plan.histogram_offset);
-    auto partial = resource.template GetBufferByByte<int32_t>(plan.output_offset);
     auto* hist = reinterpret_cast<__ubuf__ int32_t*>(histogram.GetPhyAddr());
-    asc_vf_call<LayoutInitHistogramVf>(dim3(128), hist, plan.lanes, plan.row_elems);
+    asc_vf_call<LayoutInitHistogramVf>(dim3(128), hist, plan.row_elems);
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::GlobalTensor<topk_idx_t> input;
@@ -117,9 +112,18 @@ __aicore__ inline void BuildSimtLayoutPartials(Resource& resource, GM_ADDR topk_
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(slot);
             output_credit[slot] = false;
         }
+        // Only the UB slot is rounded to whole words. The GM store below stays byte-exact.
+        auto words = mask.template ReinterpretCast<int32_t>();
+        const uint32_t word_count = (size * td.world_size + 3U) / 4U;
+        constexpr uint32_t kWordsPerFill = 8192;
+        for (uint32_t i = 0; i < word_count; i += kWordsPerFill) {
+            const uint32_t left = word_count - i;
+            AscendC::Duplicate(words[i], int32_t(0), int32_t(left < kWordsPerFill ? left : kWordsPerFill));
+        }
+        AscendC::PipeBarrier<PIPE_V>();
         asc_vf_call<LayoutRoutesVf>(dim3(128), reinterpret_cast<const __ubuf__ topk_idx_t*>(indices.GetPhyAddr()),
                                     reinterpret_cast<__ubuf__ uint8_t*>(mask.GetPhyAddr()), hist, size, td.num_topk,
-                                    td.world_size, td.num_experts, td.rank_stride, plan.row_elems, plan.lanes);
+                                    td.world_size, td.num_experts, td.rank_stride);
         // Histogram updates must finish before the next VF accumulates to it.
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
@@ -138,15 +142,13 @@ __aicore__ inline void BuildSimtLayoutPartials(Resource& resource, GM_ADDR topk_
         if (input_credit[slot]) AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot);
         if (output_credit[slot]) AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(slot);
     }
-    asc_vf_call<LayoutReduceUbVf>(dim3(128), hist, reinterpret_cast<__ubuf__ int32_t*>(partial.GetPhyAddr()),
-                                  plan.lanes, plan.row_elems);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
     const AscendC::DataCopyExtParams rank_copy(1, td.rank_stride * 4U, 0, 0, 0);
     const AscendC::DataCopyExtParams expert_copy(1, td.expert_stride * 4U, 0, 0, 0);
-    AscendC::DataCopyPad(scratch[uint64_t(core) * td.rank_stride], partial, rank_copy);
+    AscendC::DataCopyPad(scratch[uint64_t(core) * td.rank_stride], histogram, rank_copy);
     AscendC::DataCopyPad(scratch[uint64_t(cores) * td.rank_stride + uint64_t(core) * td.expert_stride],
-                         partial[td.rank_stride], expert_copy);
+                         histogram[td.rank_stride], expert_copy);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
 }

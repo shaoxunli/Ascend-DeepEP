@@ -5,11 +5,9 @@
 namespace ascend_deepep {
 struct SimtLayoutUbPlan {
     uint32_t tile = 0;
-    uint32_t lanes = 0;
     uint32_t input_bytes = 0;
     uint32_t mask_bytes = 0;
     uint32_t histogram_offset = 0;
-    uint32_t output_offset = 0;
     uint32_t row_elems = 0;
     uint32_t bytes = 0;
 };
@@ -27,20 +25,10 @@ __aicore__
         const uint64_t input = (uint64_t(tile) * topk * index_bytes + 31U) / 32U * 32U;
         const uint64_t mask = (uint64_t(tile) * world + 31U) / 32U * 32U;
         const uint64_t histogram = 2U * (input + mask);
-        for (uint32_t lanes = 128; lanes; lanes /= 2) {
-            const uint64_t output = histogram + lanes * row * 4U;
-            const uint64_t bytes = output + row * 4U;
-            if (bytes <= ub_bytes) {
-                return {tile,
-                        lanes,
-                        uint32_t(input),
-                        uint32_t(mask),
-                        uint32_t(histogram),
-                        uint32_t(output),
-                        uint32_t(row),
-                        uint32_t(bytes)};
-            }
-        }
+        // One shared histogram per AIV is also the partial written to scratch.
+        const uint64_t bytes = histogram + row * sizeof(int32_t);
+        if (bytes <= ub_bytes)
+            return {tile, uint32_t(input), uint32_t(mask), uint32_t(histogram), uint32_t(row), uint32_t(bytes)};
     }
     return {};
 }

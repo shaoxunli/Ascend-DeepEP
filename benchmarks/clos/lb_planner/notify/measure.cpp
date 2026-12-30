@@ -143,6 +143,19 @@ struct Runner {
             if (i && current != snapshot) throw std::runtime_error("unstable Notify outputs");
             snapshot.swap(current);
         }
+        if (mode != 2) {
+            // Notify only consumes the local expert slice of each source.
+            // Check the complete SIMT histogram against this source's CPU row.
+            std::vector<int32_t> hits(kExperts);
+            ACL(aclrtMemcpy(hits.data(),sizeof(orig->experts),orig->experts,sizeof(orig->experts),
+                            ACL_MEMCPY_DEVICE_TO_HOST));
+            const int32_t* expected = rows + size_t(p.rank)*kPeerRow;
+            for (int e = 0; e < kExperts; ++e) {
+                if (hits[e] == expected[e]) continue;
+                std::fprintf(stderr,"layout expert[%d]: got %d, expected %d\n",e,hits[e],expected[e]);
+                throw std::runtime_error("SIMT layout histogram mismatch");
+            }
+        }
         auto emit = [&](const void* from, size_t n) {
             if (cap < n) throw std::runtime_error("short result buffer");
             if (n) ACL(aclrtMemcpy(values,4*n,from,4*n,ACL_MEMCPY_DEVICE_TO_HOST));
