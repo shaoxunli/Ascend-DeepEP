@@ -3,9 +3,10 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from cpu import assigned, channels, expected, make_case, rewrite, split_case, verify
-from pipeline import controls
-from workloads import EXPERTS, synthetic
+from cpu import (assigned, channels, expected, make_case, repeated_slot_case, rewrite,
+                 split_case, verify, wide_split_case)
+from pipeline import CORES, K, TOKENS, controls
+from workloads import ALIGN, EXPERTS, synthetic
 
 
 class NotifyChecks(unittest.TestCase):
@@ -23,6 +24,34 @@ class NotifyChecks(unittest.TestCase):
                         self.assertNotEqual(slots[127], slots[128])
                         self.assertTrue(np.all(slots[:128] == slots[0]))
                         self.assertTrue(np.all(slots[128:] == slots[-1]))
+
+    def test_wide_split_one_row_per_donor(self):
+        for ep in (64, 128, 256, 512):
+            with self.subTest(ep=ep):
+                case = wide_split_case(ep)
+                home = EXPERTS//ep
+                n = ep//2
+                self.assertEqual(case["replicas"], n)
+                # The first hit of every expert in the last nonempty tile
+                # must go to a distinct replica, the second to its primary.
+                logical = case["topk"].reshape(CORES, -1)
+                block = np.flatnonzero(np.any(logical >= 0, axis=1))[-1]
+                tile = case["physical"].reshape(CORES, -1)[block]
+                self.assertEqual(np.unique(tile[:n]).size, n)
+                np.testing.assert_array_equal(tile[:n] % (home+1), home)
+                np.testing.assert_array_equal(tile[n:2*n], np.arange(n)*(home+1))
+                self.assertTrue(np.all(tile[2*n:] == -1))
+
+    def test_repeated_ids_span_many_blocks(self):
+        for ep in (64, 128, 256, 512):
+            with self.subTest(ep=ep):
+                case = repeated_slot_case(ep)
+                size = TOKENS//CORES*K
+                slots = case["physical"].ravel()[:size].reshape(-1, ALIGN)
+                self.assertGreater(len(slots), 3)
+                self.assertEqual(np.unique(slots[:,0]).size, len(slots))
+                self.assertTrue(np.all(slots == slots[:,:1]))
+                self.assertEqual(slots[-1,0], 0)
 
     def test_split_order_clipped_last_block_and_cross_source(self):
         ep = 64

@@ -28,7 +28,7 @@ def summarize(path):
             if (len(samples) != args["samples"] or not all(x > 0 and math.isfinite(x) for x in samples)
                     or median(samples) != float(row[name])):
                 raise ValueError(f"invalid samples for {key}")
-        if row["name"] in ("short","hot_topk","over_limit"):
+        if row["name"] in ("short","hot_topk","over_limit","split","wide_split","repeated_slot"):
             continue
         groups.setdefault((key[0],int(row["triggered"])),[]).append(row)
     result = []

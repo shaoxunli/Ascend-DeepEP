@@ -84,6 +84,31 @@ def split_case(ep, num_split):
     return _case(ep, "split", num_split, rank, topk, table, table[rank].tolist(), 100, False)
 
 
+def wide_split_case(ep):
+    """Put two hits of each of ep/2 experts on opposite sides of the same quota."""
+    experts = np.arange(ep//2) * (EXPERTS//ep)
+    topk = np.full((TOKENS, K), -1, dtype=np.int64)
+    # The first 127 hits precede the test tile, then each expert crosses
+    # from the replica to the primary within that tile. No repeated token IDs.
+    tile = TOKENS//CORES * K
+    prefix = np.tile(experts, ALIGN-1)
+    start = ((len(prefix)+tile-1)//tile)*tile
+    topk.flat[:len(prefix)] = prefix
+    topk.flat[start:start+2*len(experts)] = np.tile(experts, 2)
+    table = np.zeros((ep, EXPERTS), dtype=np.int32)
+    table[-1,experts] = ALIGN+1
+    return _case(ep, "wide_split", len(experts), ep-1, topk, table, table[-1].tolist(), 100, False)
+
+
+def repeated_slot_case(ep):
+    """Exercise the owner lookup beyond the three cached aligned blocks."""
+    topk = np.full((TOKENS, K), -1, dtype=np.int64)
+    topk[:TOKENS//CORES] = 0
+    table = np.zeros((ep, EXPERTS), dtype=np.int32)
+    table[-1,0] = TOKENS//CORES*K
+    return _case(ep, "repeated_slot", 0, ep-1, topk, table, table[-1].tolist(), 100, False)
+
+
 def _case(ep, name, index, rank, topk, table, counts, bp, select_replica):
     rng = np.random.default_rng(4997 + index + 17*ep)
     plan = reference(counts, ep, bp)

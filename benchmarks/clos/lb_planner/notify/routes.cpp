@@ -11,8 +11,8 @@ namespace lb {
 using namespace AscendC;
 namespace {
 constexpr unsigned kSlots = kMaxRoutes / kCores;
-constexpr unsigned kStripes = 32;
-constexpr unsigned kWidth = kSlots / kStripes;
+constexpr unsigned kRouteGroups = kSlots / kLanes;
+constexpr unsigned kInverseUnit = 1U << 16;
 constexpr unsigned kGroups = kRanks / 32;
 constexpr unsigned kIdsBytes = kSlots * sizeof(int64_t);
 constexpr unsigned kMaskBytes = kMaxTokens / kCores * kRanks;
@@ -22,11 +22,14 @@ enum : int {
     Block = 0, Next = Block + kExperts, Source = Next + kExperts, Global = Source + kExperts,
     Plan = Global + kExperts, Moved = Plan + 2*kRanks + kStatus,
     Bits = Moved + kExperts, Fixed = Bits + kGroups*kExperts,
-    Split = Fixed + kExperts, Stripes = Split + 8,
-    End = Stripes + kStripes*kExperts/2
+    Split = Fixed + kExperts, GroupCounts = Split + 8,
+    // Each split expert needs at least one replica, at most one per rank.
+    // Store two uint16_t group counts per word, one row per split expert.
+    End = GroupCounts + kRanks*kRouteGroups/2
 };
 static_assert(kIdsBytes + End*4 <= ascend_deepep::platform::kKernelUbBytes);
-static_assert(kMaskBytes <= End*4 && kWidth*kStripes == kSlots && kSlots < 32768);
+static_assert(kMaskBytes <= End*4 && kSlots < 65536);
+static_assert(kExperts + kRanks < 32768);  // Two nonnegative slots per signed word.
 
 // Each destination has one replica. Set bits, not atomic ticket values, encode
 // replica order. Therefore the same expert is split identically on all sources.
@@ -47,39 +50,45 @@ __simt_callee__ inline int Owner(const __ubuf__ int32_t* w, int e, int ordinal, 
     return -1;
 }
 
-// Each split expert owns a row of ballots in flattened token/TopK order.
-// The row index is private to this AIV and has no effect on replica order.
-constexpr int kBallotExperts = 4;
-
-template <int Rows>
+// Form one same-expert lane set per position from the bit planes of the split tag.
+// Only the first lane of an (expert, group) pair writes its local population.
 __simt_callee__ inline void MapSplits(__ubuf__ int64_t* ids, __ubuf__ int32_t* w,
-                                     int slots, int ep, int home)
+                                    int slots, int ep, int home, int splits)
 {
-    constexpr int threads = 256, groups = kSlots / kLanes;
+    constexpr int threads = 256, groups = kRouteGroups;
     constexpr int perLane = groups / kLanes;
-    static_assert(kSlots % threads == 0 && groups % kLanes == 0 && Rows * kLanes <= threads);
-    static_assert(Stripes + 2 * Rows * groups <= End);
+    static_assert(kSlots % threads == 0 && groups % kLanes == 0);
+    static_assert(kLanes == 32 && kSlots == groups * kLanes);
     const int tid = threadIdx.x, lane = tid % kLanes;
-    auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(w + Stripes);
-    auto* offsets = w + Stripes + Rows * groups;
+    auto* counts = reinterpret_cast<__ubuf__ uint16_t*>(w + GroupCounts);
     for (int i = tid; i < kSlots; i += threads) {
         const int e = i < slots ? int(ids[i]) : -1;
-        const int tag = e >= 0 ? w[Fixed + e] : 0;
-#pragma unroll
-        for (int row = 0; row < Rows; ++row) {
-            const uint32_t hits = asc_ballot(tag == ~row);
-            if (lane == 0) masks[row * groups + i / kLanes] = hits;
+        const int tag = e < 0 ? 0 : w[Fixed + e];
+        uint32_t peers = asc_ballot(tag < 0);
+        if (!peers) continue;
+        // Every lane in this warp participates. The initial mask excludes
+        // padding and fixed slots, irrespective of their low bits.
+        const int row = ~tag;
+        for (int bit = 1; bit < splits; bit *= 2) {
+            const uint32_t ones = asc_ballot((row & bit) != 0);
+            peers &= (row & bit) ? ones : ~ones;
+        }
+        if (tag < 0) {
+            const int local = __popc(peers & ((1U << lane) - 1));
+            if (!local) counts[row * groups + i / kLanes] = __popc(peers);
+            // Only the UB copy is packed. Preserve the low 16 bits for the ID.
+            ids[i] = e | (local << 16);
         }
     }
     asc_syncthreads();
-    // One warp scans each row. Each lane owns consecutive 32-position groups.
-    if (tid < Rows * kLanes) {
-        const int begin = tid * perLane;
+    // One warp scans all groups of a row. Empty groups were zeroed by SIMD.
+    for (int row = tid / kLanes; row < splits; row += threads / kLanes) {
+        const int idx = row * groups + perLane * lane;
         int prefix[perLane], local = 0;
 #pragma unroll
         for (int j = 0; j < perLane; ++j) {
             prefix[j] = local;
-            local += __popc(masks[begin + j]);
+            local += counts[idx + j];
         }
         int sum = local;
 #pragma unroll
@@ -88,18 +97,26 @@ __simt_callee__ inline void MapSplits(__ubuf__ int64_t* ids, __ubuf__ int32_t* w
             if (lane >= step) sum += extra;
         }
 #pragma unroll
-        for (int j = 0; j < perLane; ++j) offsets[begin + j] = sum - local + prefix[j];
+        for (int j = 0; j < perLane; ++j) counts[idx + j] = sum - local + prefix[j];
     }
     asc_syncthreads();
     for (int i = tid; i < slots; i += threads) {
-        const int e = int(ids[i]);
-        if (e < 0) continue;
+        const int code = int(ids[i]);
+        if (code < 0) continue;
+        const int e = code & 65535;
         int slot = w[Fixed + e];
         if (slot < 0) {
-            const int row = Rows == 1 ? 0 : ~slot;
-            const int group = row * groups + i / kLanes;
-            const int pos = offsets[group] + __popc(masks[group] & ((1U << lane) - 1));
-            slot = Owner(w, e, w[Source + e] + w[Block + e] + pos, ep, home);
+            const int pos = counts[(~slot) * groups + i / kLanes] + (code >> 16);
+            // Quotas are block aligned. A tile with unique experts per token
+            // intersects at most three aligned blocks per expert.
+            const int start = w[Block + e];
+            const int block = (start % kAlign + pos) / kAlign;
+            if (block < 2) {
+                slot = (w[Next + e] >> (16 * block)) & 65535;
+            } else {
+                slot = w[Source + e];
+                if (slot < 0) slot = Owner(w, e, start + pos, ep, home);
+            }
         }
         ids[i] = slot;
     }
@@ -112,7 +129,6 @@ __simt_vf__ __launch_bounds__(256) void MapVf(
     const int tid = threadIdx.x;
     const int home = kExperts / ep;
     const bool active = w[Plan + 2*ep + 3] != 0;
-    auto* counts = reinterpret_cast<__ubuf__ int16_t*>(w + Stripes);
     if (active) {
         // Zeroed by SIMD. Each replica is unique, including bit 31.
         for (int d = tid; d < ep; d += 256) {
@@ -131,10 +147,17 @@ __simt_vf__ __launch_bounds__(256) void MapVf(
             const int end = w[Source + e] + w[Next + e];
             int slot = e + e / home;
             if (first < end && first < w[Moved + e]) {
-                slot = Owner(w,e,first,ep,home);
-                if (first/kAlign != (end-1)/kAlign && slot != Owner(w,e,end-1,ep,home)) {
-                    // Negative tags encode the ballot row. The stripe fallback
-                    // only needs the sign, even when the row exceeds the limit.
+                slot = Owner(w, e, first, ep, home);
+                const int span = (end - 1) / kAlign - first / kAlign;
+                const int last = span ? Owner(w, e, end - 1, ep, home) : slot;
+                if (slot != last) {
+                    // Reuse the three input words after consuming this expert's
+                    // bounds. More than three blocks can occur with duplicate IDs.
+                    const int second = span == 1 ? last :
+                        Owner(w, e, (first / kAlign + 1) * kAlign, ep, home);
+                    w[Block + e] = first;
+                    w[Next + e] = slot | (second << 16);
+                    w[Source + e] = span <= 2 ? last : -1;
                     slot = ~asc_atomic_add(w + Split, 1);
                 }
             }
@@ -147,41 +170,8 @@ __simt_vf__ __launch_bounds__(256) void MapVf(
                 const int e = int(ids[i]);
                 if (e >= 0) ids[i] = w[Fixed + e];
             }
-        } else if (splits == 1) {
-            MapSplits<1>(ids, w, slots, ep, home);
-        } else if (splits <= kBallotExperts) {
-            MapSplits<kBallotExperts>(ids, w, slots, ep, home);
         } else {
-            if (tid < kStripes) {
-                for (int i = tid*kWidth; i < (tid+1)*kWidth && i < slots; ++i) {
-                    const int e = int(ids[i]);
-                    if (e >= 0 && w[Fixed + e] < 0) ++counts[tid*kExperts + e];
-                }
-            }
-            asc_syncthreads();
-            for (int e = tid; e < kExperts; e += 256) {
-                if (w[Fixed + e] >= 0) continue;
-                int sum = 0;
-                for (int stripe = 0; stripe < kStripes; ++stripe) {
-                    auto& n = counts[stripe*kExperts + e];
-                    const int old = n;
-                    n = int16_t(sum);
-                    sum += old;
-                }
-            }
-            asc_syncthreads();
-            if (tid < kStripes) {
-                for (int i = tid*kWidth; i < (tid+1)*kWidth && i < slots; ++i) {
-                    const int e = int(ids[i]);
-                    if (e < 0) continue;
-                    int slot = w[Fixed + e];
-                    if (slot < 0) {
-                        const int pos = w[Source + e] + w[Block + e] + counts[tid*kExperts + e]++;
-                        slot = Owner(w, e, pos, ep, home);
-                    }
-                    ids[i] = slot;
-                }
-            }
+            MapSplits(ids, w, slots, ep, home, splits);
         }
     } else {
         for (int i = tid; i < slots; i += 256) {
@@ -221,13 +211,17 @@ __simt_vf__ __launch_bounds__(256) void MapVf(
 }
 
 __simt_vf__ __launch_bounds__(256) void MaskVf(const __ubuf__ int64_t* ids, __ubuf__ uint8_t* mask,
-                                               int tokens, int ep)
+                                               int tokens, int ep, unsigned inverse)
 {
+    // For all supported shapes, (stride - 1) * max_slot < 2^16.
+    // floor(slot * ceil(2^16 / stride) / 2^16) is exact on this interval.
+    static_assert((kMaxLocal - 1) * (kExperts + kRanks - 1) < kInverseUnit);
     const int tid = threadIdx.x;
     if (tid < tokens) {
+#pragma unroll
         for (int i = 0; i < kTopK; ++i) {
-            int slot = int(ids[tid*kTopK + i]);
-            if (slot >= 0) mask[tid*ep + slot/(kExperts/ep + 1)] = 1;
+            const int slot = int(ids[tid*kTopK + i]);
+            if (slot >= 0) mask[tid*ep + ((unsigned(slot) * inverse) >> 16)] = 1;
         }
     }
 }
@@ -258,6 +252,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void clos_lb_rout
     mask.SetGlobalBuffer(a->mask);
     stats.SetGlobalBuffer(a->stats);
     plan.SetGlobalBuffer(a->plan);
+    const unsigned inverse = (kInverseUnit - 1) / (kExperts / p.ep + 1) + 1;
     if (tokens) DataCopy(ids, logical[begin*kTopK], tokens*kTopK);
     DataCopy(w[Block], stats[core*kExperts], kExperts);
     if (core+1 < kCores) {
@@ -286,7 +281,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void clos_lb_rout
         for (int i = 0; i < words; i += 8192)
             Duplicate(w[i], int32_t(0), words - i < 8192 ? words - i : 8192);
         PipeBarrier<PIPE_V>();
-        asc_vf_call<MaskVf>(dim3(256), x, reinterpret_cast<__ubuf__ uint8_t*>(scratch), tokens, p.ep);
+        asc_vf_call<MaskVf>(dim3(256), x, reinterpret_cast<__ubuf__ uint8_t*>(scratch), tokens, p.ep, inverse);
         Edge<HardEvent::V_MTE3>();
         DataCopy(physical[begin*kTopK], ids, tokens*kTopK);
         DataCopy(mask[begin*p.ep], w.ReinterpretCast<uint8_t>(), tokens*p.ep);
