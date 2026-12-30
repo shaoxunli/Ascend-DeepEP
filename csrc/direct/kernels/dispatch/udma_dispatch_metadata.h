@@ -55,7 +55,7 @@ __simt_vf__ __launch_bounds__(Threads) inline void DispatchSourceIndicesVf(
     for (uint32_t peer = threadIdx.x / lanes; peer < world; peer += Threads / lanes) {
         const uint32_t previous = channel ? channels[uint64_t(peer) * channel_count + channel - 1] : 0;
         const uint32_t last = channels[uint64_t(peer) * channel_count + channel];
-        const uint32_t rank_base = rank ? ranks[uint64_t(rank - 1) * world + peer] : 0;
+        const uint32_t rank_base = rank ? ranks[peer] : 0;
 #if DEEPEP_CLOS_DEBUG
         if (last < previous || last - previous > stride || uint64_t(rank_base) + last > capacity) {
             DEEPEP_DISPATCH_SIMT_TRAP("stage=src_indices rank=%u peer=%u channel=%u previous=%u last=%u "
@@ -109,7 +109,7 @@ __simt_vf__ __launch_bounds__(Threads) inline void DispatchTopkScatterSimtVf(
         if (ordinal < 0) {
             continue;
         }
-        const uint32_t rank_base = rank ? rank_prefix[uint64_t(rank - 1) * world_size + dst_rank] : 0;
+        const uint32_t rank_base = rank ? rank_prefix[dst_rank] : 0;
         const uint64_t column = uint64_t(dst_rank) * num_channels + channel;
         const uint32_t previous = channel ? channel_prefix[column - 1] : 0;
 #if DEEPEP_CLOS_DEBUG
@@ -302,7 +302,7 @@ __aicore__ inline void DispatchMetadata(
         const uint64_t self_started = trace.Now();
         // Metadata stores are issued before self-copy. Keep self rows in list
         // order and drain BOTH ping-pong slots before the next channel.
-        const uint32_t rank_base = td.rank ? ranks.GetValue((td.rank - 1) * world + td.rank) : 0;
+        const uint32_t rank_base = td.rank ? ranks.GetValue(td.rank) : 0;
         const uint32_t previous = ch ? channels.GetValue(td.rank * td.num_channels + ch - 1) : 0;
         const uint32_t last = channels.GetValue(td.rank * td.num_channels + ch);
         uint32_t row = rank_base + previous;

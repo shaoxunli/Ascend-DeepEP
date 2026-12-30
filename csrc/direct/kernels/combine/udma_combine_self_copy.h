@@ -71,8 +71,8 @@ __aicore__ inline void CopyCompactSelf(Resource& resource, GM_ADDR x, GM_ADDR we
     if (core < first) return;
     AscendC::GlobalTensor<int32_t> ranks;
     ranks.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
-    const uint32_t base = td.rank ? ranks.GetValue((td.rank - 1) * td.world_size + td.rank) : 0U;
-    const uint32_t rows = ranks.GetValue(td.rank * td.world_size + td.rank) - base;
+    const uint32_t base = td.rank ? ranks.GetValue(ascend_deepep::SourcePrefixIndex(td, td.rank - 1)) : 0U;
+    const uint32_t rows = ranks.GetValue(ascend_deepep::SourcePrefixIndex(td, td.rank)) - base;
     const uint32_t workers = td.block_dim - first;
     const uint32_t begin = uint64_t(rows) * (core - first) / workers;
     const uint32_t end = uint64_t(rows) * (core - first + 1) / workers;
@@ -153,8 +153,8 @@ __aicore__ inline void CombineSelfCopy(
     const int32_t channel_stride = copy_aivs;
     const int32_t source_rank = rank;
     const int32_t source_rank_base =
-        source_rank > 0 ? rank_prefix_gm.GetValue((source_rank - 1) * world_size + rank) : 0;
-    const int32_t source_rank_end = rank_prefix_gm.GetValue(source_rank * world_size + rank);
+        source_rank > 0 ? rank_prefix_gm.GetValue(ascend_deepep::SourcePrefixIndex(tiling, source_rank - 1)) : 0;
+    const int32_t source_rank_end = rank_prefix_gm.GetValue(ascend_deepep::SourcePrefixIndex(tiling, source_rank));
     const int32_t source_rank_tokens = source_rank_end - source_rank_base;
     __gm__ uint8_t* remote_shmem_base = static_cast<__gm__ uint8_t*>(
         aclshmem_ptr(reinterpret_cast<__gm__ uint8_t*>(symmetric_buffer), source_rank));

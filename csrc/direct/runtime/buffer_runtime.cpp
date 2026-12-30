@@ -19,6 +19,9 @@
 #include "jit/runtime.hpp"
 #endif
 #include "ops/launcher.h"
+#include "ops/stream_allocator.h"
+#include "kernels/lb/notify.h"
+#include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
 #include "ops/unpermute.h"
 #include "ops/combine.h"
 #include "ops/dispatch.h"
@@ -461,13 +464,47 @@ BufferRuntime::GetDispatchLayoutV2Simt(torch::Tensor topk_idx, int64_t num_exper
                                                  RequireShmem().FftsAddr(), allocation_stream_id, false, num_aiv);
 }
 
+std::vector<torch::Tensor> BufferRuntime::PrepareLoadBalance(torch::Tensor topk_idx, int64_t num_experts,
+                                                              int64_t tolerance_bp)
+{
+    auto& shmem = RequireShmem();
+    TORCH_CHECK(dispatch_output_control_ && !shmem.Recovery() && num_device_aiv_ >= lb::kCores,
+                "LB requires V2 UDMA with 32 AIVs and recovery disabled");
+    TORCH_CHECK(c10_npu::currentStreamCaptureStatusMayInitCtx() == c10_npu::CaptureStatus::None,
+                "LB preparation requires eager execution");
+    TORCH_CHECK(topk_idx.dim() == 2 && topk_idx.is_contiguous() && topk_idx.scalar_type() == torch::kInt64 &&
+                    topk_idx.size(0) <= lb::kMaxTokens && topk_idx.size(1) <= 16 &&
+                    num_experts == (num_ranks_ == 8 ? 64 : lb::kExperts) &&
+                    tolerance_bp >= 0 && tolerance_bp <= 10000, "unsupported logical LB layout");
+    const lb::Params p{int(num_ranks_), int(rank_), int(topk_idx.size(0)), int(tolerance_bp),
+                       shmem.InstanceId(), shmem.FftsAddr(), int(topk_idx.size(1))};
+    TORCH_CHECK(lb::valid(p), "unsupported LB group or top-k width");
+    ascend_deepep::ops::StreamAllocator alloc(c10::nullopt);
+    alloc.Record({topk_idx});
+    auto opt = topk_idx.options().dtype(torch::kInt32);
+    auto stats = alloc.Empty({lb::kWorkspace}, opt);
+    auto gathered = alloc.Empty({num_ranks_, lb::kExperts}, opt);
+    auto plan = alloc.Empty({2 * num_ranks_ + lb::kStatus}, opt);
+    auto physical = alloc.Empty(topk_idx.sizes(), topk_idx.options());
+    auto mask = alloc.Empty({p.tokens, p.ep}, opt.dtype(torch::kBool));
+    auto counts = alloc.Empty({num_experts / num_ranks_ + 1}, opt);
+    static_assert(sizeof(lb::Publication) == udma::kLbPublicationBytes);
+    auto* pub = reinterpret_cast<lb::Publication*>(static_cast<uint8_t*>(dispatch_output_control_) +
+                                                   udma::LbPublicationOffset(p.ep));
+    lb::prepare(c10_npu::getCurrentNPUStream().stream(), p, topk_idx.data_ptr<int64_t>(), pub,
+                {uintptr_t(stats.data_ptr()), uintptr_t(gathered.data_ptr()), uintptr_t(plan.data_ptr()),
+                 uintptr_t(physical.data_ptr()), uintptr_t(mask.data_ptr()), uintptr_t(counts.data_ptr())});
+    return {physical, mask, counts, plan};
+}
+
 BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
     torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_idx,
     c10::optional<torch::Tensor> topk_weights, int64_t num_experts, int64_t expert_alignment, int64_t num_worst_tokens,
     int64_t num_aiv, int64_t num_max_nvl_chunked_send_tokens, int64_t num_max_nvl_chunked_recv_tokens,
     c10::optional<int64_t> allocation_stream_id, c10::optional<int64_t> num_max_tokens_per_rank,
     int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit, bool defer_public_expert_prefix,
-    const std::vector<int64_t>& launch_plan, bool simt_layout, int64_t notify_num_aiv)
+    const std::vector<int64_t>& launch_plan, bool simt_layout, int64_t notify_num_aiv,
+    const std::vector<torch::Tensor>& lb_layout)
 {
     TORCH_CHECK(notify_num_aiv >= 0 && notify_num_aiv <= num_device_aiv_,
                 "notify_num_aiv must be zero or within the device AIV core count");
@@ -475,18 +512,28 @@ BufferRuntime::FreshDispatchHostResult BufferRuntime::IntranodeDispatchFromTopk(
     // Same layout kernels and allocation policy as the two-call path. Keep all
     // layout owners alive through notify/dispatch submission without a Python
     // round trip. This is Host entry composition, not device-kernel fusion.
-    auto layout = simt_layout ? GetDispatchLayoutV2Simt(topk_idx, num_experts, num_aiv, allocation_stream_id)
-                              : GetDispatchLayout(topk_idx, num_experts, allocation_stream_id);
+    const bool prepared_lb = !lb_layout.empty();
+    decltype(GetDispatchLayout(topk_idx, num_experts, allocation_stream_id)) layout;
+    if (prepared_lb) {
+        TORCH_CHECK(lb_layout.size() == 2 && num_experts == (num_ranks_ == 8 ? 64 : lb::kExperts) + num_ranks_ &&
+                        lb_layout[1].numel() == num_experts / num_ranks_, "invalid physical LB layout");
+        std::get<3>(layout) = lb_layout[0];
+        std::get<2>(layout) = lb_layout[1];
+    } else {
+        layout = simt_layout ? GetDispatchLayoutV2Simt(topk_idx, num_experts, num_aiv, allocation_stream_id)
+                             : GetDispatchLayout(topk_idx, num_experts, allocation_stream_id);
+    }
     std::vector<torch::Tensor> public_handle;
     auto result = ascend_deepep::ops::Dispatch(
-        x, x_scales, topk_idx, topk_weights, std::get<0>(layout), std::get<3>(layout), std::get<2>(layout), 0,
+        x, x_scales, topk_idx, topk_weights, prepared_lb ? c10::optional<torch::Tensor>{} : std::get<0>(layout),
+        std::get<3>(layout), std::get<2>(layout), 0,
         c10::nullopt, c10::nullopt, expert_alignment, num_worst_tokens, num_aiv, num_max_nvl_chunked_send_tokens,
         num_max_nvl_chunked_recv_tokens, static_cast<int>(rank_), static_cast<int>(num_ranks_),
         static_cast<std::size_t>(num_bytes_ > 0 ? num_bytes_ : kCommMetaBytes), notify_workspace_bytes_,
         symmetric_workspace_active_, (data_op_engine_type_ & ACLSHMEM_DATA_OP_UDMA) != 0, RequireShmem(),
         KernelWorkspace(), allocation_stream_id, num_max_tokens_per_rank, udma_peers_per_worker, udma_wqes_per_visit,
         c10::nullopt, &public_handle, defer_public_expert_prefix, dispatch_output_control_, launch_plan, c10::nullopt,
-        false, true, notify_num_aiv, kernel_trace_.get());
+        false, !prepared_lb, notify_num_aiv, kernel_trace_.get(), prepared_lb);
     symmetric_workspace_active_ = true;
     return {result, public_handle, std::get<3>(layout)};
 }

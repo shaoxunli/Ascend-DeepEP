@@ -87,9 +87,9 @@ __aicore__ inline void CombineSelfPipelineImpl(
     uint32_t row[kMaxPeers]{}, end[kMaxPeers]{}, chunk_end[kMaxPeers]{}, cursor[kMaxPeers]{}, field[kMaxPeers]{};
     for (uint32_t p = 0; p < sender.Count(); ++p) {
         const uint32_t peer = sender.Rank(p);
-        const uint32_t begin = peer ? prefix.GetValue((peer - 1) * td.world_size + td.rank) : 0;
+        const uint32_t begin = peer ? prefix.GetValue(ascend_deepep::SourcePrefixIndex(td, peer - 1)) : 0;
         row[p] = begin + core * chunk;
-        end[p] = prefix.GetValue(peer * td.world_size + td.rank);
+        end[p] = prefix.GetValue(ascend_deepep::SourcePrefixIndex(td, peer));
     }
     bool pending = true;
     while (pending) {
@@ -136,8 +136,8 @@ __aicore__ inline void CombineSelfPipelineImpl(
             pending |= row[p] < end[p];
         }
     }
-    const uint32_t self_begin = td.rank ? prefix.GetValue((td.rank - 1) * td.world_size + td.rank) : 0;
-    const uint32_t self_end = prefix.GetValue(td.rank * td.world_size + td.rank);
+    const uint32_t self_begin = td.rank ? prefix.GetValue(ascend_deepep::SourcePrefixIndex(td, td.rank - 1)) : 0;
+    const uint32_t self_end = prefix.GetValue(ascend_deepep::SourcePrefixIndex(td, td.rank));
     for (uint32_t begin = self_begin + core * chunk; begin < self_end; begin += cores * chunk) {
         const uint32_t end = begin + chunk < self_end ? begin + chunk : self_end;
         unpermute::UnpermuteRange<T, reserved>(resource, reinterpret_cast<GM_ADDR>(td.expanded_x), nullptr,
@@ -178,8 +178,8 @@ __aicore__ inline void CombinePipelineImpl(
     if (core >= senders) {
         AscendC::GlobalTensor<int32_t> prefix;
         prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
-        const uint32_t self_begin = td.rank ? prefix.GetValue((td.rank - 1) * td.world_size + td.rank) : 0;
-        const uint32_t self_end = prefix.GetValue(td.rank * td.world_size + td.rank);
+        const uint32_t self_begin = td.rank ? prefix.GetValue(ascend_deepep::SourcePrefixIndex(td, td.rank - 1)) : 0;
+        const uint32_t self_end = prefix.GetValue(ascend_deepep::SourcePrefixIndex(td, td.rank));
         UnpermuteTilingData a{};
         a.num_recv_tokens = td.num_recv_tokens;
         a.num_expanded_tokens = td.num_expanded_tokens;

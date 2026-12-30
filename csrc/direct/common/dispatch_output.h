@@ -29,9 +29,20 @@ inline constexpr bool ValidMetadataOutput(uint64_t base, uint32_t rows, uint32_t
     if (!row_bytes) return base == 0;
     return (!rows || base != 0) && base <= UINT64_MAX - uint64_t(rows) * row_bytes;
 }
-ASCEND_DEEPEP_OUTPUT_FN uint64_t OutputControlBytes(uint32_t world)
+ASCEND_DEEPEP_OUTPUT_FN uint64_t LbPublicationOffset(uint32_t world)
 {
     return (uint64_t(world) + 1U) * kOutputSlotBytes;
+}
+// One symmetric area per Buffer. Keep the offset row contiguous for the
+// existing MTE2 load and the independent SIMT metadata senders.
+inline constexpr uint64_t kLbPublicationBytes = (1024U + 512U * 32U) * sizeof(int32_t);
+ASCEND_DEEPEP_OUTPUT_FN uint64_t LbOffsetsOffset(uint32_t world)
+{
+    return LbPublicationOffset(world) + kLbPublicationBytes;
+}
+ASCEND_DEEPEP_OUTPUT_FN uint64_t OutputControlBytes(uint32_t world)
+{
+    return LbOffsetsOffset(world) + ((world * sizeof(int32_t) + 511U) / 512U) * 512U;
 }
 ASCEND_DEEPEP_OUTPUT_FN uint64_t OutputRecordOffset(uint32_t rank)
 {

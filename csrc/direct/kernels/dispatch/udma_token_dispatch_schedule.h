@@ -41,7 +41,7 @@ __aicore__ inline void DispatchTokenRemote(
                     const uint32_t peer = sender.Rank(p);
                     const uint32_t previous = ch ? channel_gm.GetValue(peer * td.num_channels + ch - 1) : 0;
                     total[p] = channel_gm.GetValue(peer * td.num_channels + ch) - previous;
-                    row[p] = (td.rank ? rank_gm.GetValue((td.rank - 1) * td.world_size + peer) : 0) +
+                    row[p] = (td.rank ? rank_gm.GetValue(peer) : 0) +
                              (ch ? channel_gm.GetValue(peer * td.num_channels + ch - 1) : 0);
                 }
                 for (uint32_t start = begin; start < end; start += max_tile) {

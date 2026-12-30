@@ -118,24 +118,28 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     auto staging_pingpong_ub = resource.template GetBufferByByte<uint8_t>(0);
     AscendC::DataCopyPadExtParams<uint8_t> uint8_pad_params{false, 0, 0, 0};
 
+    const int32_t prefix_step = tiling.compact_prefix ? 1 : world_size;
+    const int32_t prefix_column = tiling.compact_prefix ? 0 : rank;
+    const int32_t last_index = (world_size - 1) * prefix_step + prefix_column;
     if (num_topk > 0 && !tiling.dispatch_skip_topk_init) {
         const uint64_t init_started = trace.Now();
         const uint32_t rows = DispatchMin(
-            rank_prefix_gm.GetValue((world_size - 1) * world_size + rank), num_output_tokens);
+            rank_prefix_gm.GetValue(last_index), num_output_tokens);
         ascend_deepep::udma::InitializeDispatchTopk(resource, symmetric_buffer, tiling, rows, core_idx, core_num);
         trace.Add(Trace::TopkInitCycles, init_started);
     }
     if (tiling.udma_output_control && core_idx == 0) {
         ascend_deepep::udma::PrepareDispatchOutput(resource, tiling.udma_output_control, rank, world_size,
             recv_x, recv_x_scales, tiling.num_output_tokens,
-            static_cast<uint32_t>(rank_prefix_gm.GetValue((world_size - 1) * world_size + rank)),
+            static_cast<uint32_t>(rank_prefix_gm.GetValue(last_index)),
             hidden_bytes, tiling.has_x_scales ? scale_row_bytes : 0, tiling.instance_id,
             tiling.metadata_direct_output ? tiling.metadata_src_output : 0,
             tiling.metadata_direct_output ? tiling.metadata_weight_output : 0,
             tiling.metadata_direct_output && !tiling.cached_mode ? sizeof(int32_t) : 0U,
             tiling.metadata_direct_output && tiling.has_topk_weights ? topk_weights_row_bytes : 0U,
             tiling.metadata_direct_output && !tiling.omit_topk_output ? tiling.metadata_topk_output : 0,
-            tiling.metadata_direct_output && !tiling.omit_topk_output ? topk_idx_row_bytes : 0U);
+            tiling.metadata_direct_output && !tiling.omit_topk_output ? topk_idx_row_bytes : 0U,
+            tiling.compact_prefix ? reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix) : nullptr);
     }
     trace.Mark(Trace::InitDone);
     // Clears incoming payload markers and publishes this invocation's output
@@ -165,24 +169,29 @@ __aicore__ inline void DispatchUdmaKernelImpl(
         }
     }
 
+    // Only the outbound base row is consumed by senders. LB destinations
+    // wrote one entry per peer as part of publishing these output addresses.
+    GM_ADDR send_bases = tiling.compact_prefix
+        ? reinterpret_cast<GM_ADDR>(tiling.udma_output_control + ascend_deepep::udma::LbOffsetsOffset(world_size))
+        : rank_prefix_matrix + (rank ? uint64_t(rank - 1) * world_size * sizeof(int32_t) : 0U);
     // Dedicated helpers copy while payload owners start UDMA. In shared mode
     // every AIV, including a scale producer, runs its post-submit callback.
     if (!tiling.dispatch_self_after_submit) {
         ascend_deepep::udma::DispatchMetadata(resource, x, dispatch_scales, topk_idx, topk_weights,
-            dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, send_head,
+            dispatch_plan, send_bases, channel_prefix_matrix, symmetric_buffer, send_head,
             tiling, core_idx, core_num, kDispatchStageBytes, recv_x, recv_x_scales, trace);
         trace.Mark(Trace::MetadataDone);
     }
     if (tiling.udma_token_schedule) {
         ascend_deepep::udma::DispatchTokenRemote(resource, x, dispatch_scales,
-            dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling, core_idx, core_num);
+            dispatch_plan, send_bases, channel_prefix_matrix, symmetric_buffer, tiling, core_idx, core_num);
     } else {
         ascend_deepep::udma::DispatchOverlapWork<decltype(resource), Trace> overlap{
             resource, trace, x, dispatch_scales, topk_idx, topk_weights, dispatch_plan,
-            rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, send_head, recv_x, recv_x_scales,
+            send_bases, channel_prefix_matrix, symmetric_buffer, send_head, recv_x, recv_x_scales,
             tiling, uint32_t(core_idx), uint32_t(core_num)};
         ascend_deepep::udma::DispatchRemote(resource, x, dispatch_scales,
-            dispatch_plan, rank_prefix_matrix, channel_prefix_matrix, symmetric_buffer, tiling, core_idx, core_num, trace, overlap);
+            dispatch_plan, send_bases, channel_prefix_matrix, symmetric_buffer, tiling, core_idx, core_num, trace, overlap);
     }
 
     // DispatchRemote has joined all senders after Quiet. Subsequent handle
@@ -190,7 +199,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
     if (tiling.recovery.address && core_idx == 0)
         ascend_deepep::PublishRecovery(tiling.recovery, resource.template GetBufferByByte<uint64_t>(0));
 
-    const int32_t actual_recv_tokens = rank_prefix_gm.GetValue((world_size - 1) * world_size + rank);
+    const int32_t actual_recv_tokens = rank_prefix_gm.GetValue(last_index);
     const int32_t recv_tokens_to_copy = DispatchMin(actual_recv_tokens, num_output_tokens);
     const int32_t tokens_per_worker = recv_tokens_to_copy / core_num;
     const int32_t extra_tokens = recv_tokens_to_copy % core_num;
@@ -269,9 +278,9 @@ __aicore__ inline void DispatchUdmaKernelImpl(
             // Copy only remote contributors; stale self SHMEM must never overwrite
             // the final tensor. Rank prefixes define one contiguous self interval.
             const int32_t self_begin = tiling.channel_metadata && rank > 0
-                ? rank_prefix_gm.GetValue((rank - 1) * world_size + rank) : 0;
+                ? rank_prefix_gm.GetValue((rank - 1) * prefix_step + prefix_column) : 0;
             const int32_t self_end = tiling.channel_metadata
-                ? rank_prefix_gm.GetValue(rank * world_size + rank) : 0;
+                ? rank_prefix_gm.GetValue(rank * prefix_step + prefix_column) : 0;
             for (uint32_t part = 0; part < 2; ++part) {
                 const int32_t begin = part == 0 ? recv_token_begin :
                     (recv_token_begin > self_end ? recv_token_begin : self_end);
@@ -301,7 +310,7 @@ __aicore__ inline void DispatchUdmaKernelImpl(
                     ? tiling.metadata_topk_output : reinterpret_cast<uint64_t>(symmetric_buffer) + tiling.topk_idx_buffer_offset),
             reinterpret_cast<__gm__ int32_t*>(tiling.v2_src_metadata),
             tiling.rank, tiling.world_size, tiling.num_max_tokens_per_rank / tiling.world_size, tiling.num_topk,
-            tiling.num_output_tokens, uint32_t(core_idx), uint32_t(core_num));
+            tiling.num_output_tokens, uint32_t(core_idx), uint32_t(core_num), bool(tiling.compact_prefix));
         AscendC::PipeBarrier<PIPE_V>();
         if constexpr (Trace::enabled) {
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);

@@ -71,6 +71,9 @@ public:
         torch::Tensor topk_idx, int64_t num_experts, int64_t num_aiv,
         c10::optional<int64_t> allocation_stream_id = c10::nullopt);
 
+    std::vector<torch::Tensor> PrepareLoadBalance(torch::Tensor topk_idx, int64_t num_experts,
+                                                   int64_t tolerance_bp);
+
     using FreshDispatchHostResult =
         std::tuple<std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
                               c10::optional<torch::Tensor>, std::vector<int64_t>, torch::Tensor, torch::Tensor,
@@ -83,7 +86,7 @@ public:
         int64_t num_max_nvl_chunked_recv_tokens, c10::optional<int64_t> allocation_stream_id,
         c10::optional<int64_t> num_max_tokens_per_rank, int64_t udma_peers_per_worker, int64_t udma_wqes_per_visit,
         bool defer_public_expert_prefix, const std::vector<int64_t>& launch_plan, bool simt_layout,
-        int64_t notify_num_aiv = 0);
+        int64_t notify_num_aiv = 0, const std::vector<torch::Tensor>& lb_layout = {});
 
     std::tuple<torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>,
                std::vector<int64_t>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>

@@ -56,7 +56,11 @@ set_target_properties(deepep_kernels PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE
 
 # Layout, Notify and Combine are always compiled into the device libraries.
 set(_direct "${DEEPEP_SOURCE_DIR}/csrc/direct")
-add_library(deepep_clos_kernels SHARED
+set(_lb_sources
+    "${_direct}/kernels/lb/kernel.cpp" "${_direct}/kernels/lb/statistics.cpp"
+    "${_direct}/kernels/lb/routes.cpp" "${_direct}/kernels/lb/notify.cpp")
+set_source_files_properties(${_lb_sources} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+add_library(deepep_clos_kernels SHARED ${_lb_sources}
     "${_direct}/kernels/kernel_trace.cpp"
     "${_direct}/kernels/abi.cpp"
     "${_direct}/kernels/dispatch/dispatch_layout.cpp" "${_direct}/kernels/notify/notify_dispatch.cpp"

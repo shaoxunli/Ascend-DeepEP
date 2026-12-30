@@ -208,7 +208,7 @@ __aicore__ inline void CombineUdmaImpl(
         if (tiling.combine_direct_self && token_begin < token_end && tiling.rank != 0) {
             AscendC::GlobalTensor<int32_t> ranks;
             ranks.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix));
-            self_input_base = ranks.GetValue((tiling.rank - 1U) * tiling.world_size + tiling.rank);
+            self_input_base = ranks.GetValue(ascend_deepep::SourcePrefixIndex(tiling, tiling.rank - 1U));
         }
 
         int32_t input_buffer_idx = 0;

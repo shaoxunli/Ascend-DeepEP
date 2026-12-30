@@ -38,8 +38,8 @@ __aicore__ inline void CombineTokenRemote(
             uint32_t remaining = 0;
             for (uint32_t p = 0; p < sender.Count(); ++p) {
                 const uint32_t peer = sender.Rank(p);
-                row[p] = peer ? rank_gm.GetValue((peer - 1) * td.world_size + td.rank) : 0;
-                end[p] = rank_gm.GetValue(peer * td.world_size + td.rank);
+                row[p] = peer ? rank_gm.GetValue(ascend_deepep::SourcePrefixIndex(td, peer - 1)) : 0;
+                end[p] = rank_gm.GetValue(ascend_deepep::SourcePrefixIndex(td, peer));
                 row[p] += (core + peer * ((workers + td.world_size - 1) / td.world_size)) % workers;
                 if (row[p] < end[p])
                     remaining += (end[p] - row[p] + workers - 1) / workers;

@@ -196,14 +196,16 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
     TORCH_CHECK(src_idx.dim() == 1, "src_idx must have shape [num_recv_tokens]");
     TORCH_CHECK(src_idx.scalar_type() == torch::kInt32, "src_idx must be int32");
     TORCH_CHECK(src_idx.size(0) == x.size(0), "src_idx and x must have the same num_recv_tokens");
-    TORCH_CHECK(rank_prefix_matrix.dim() == 2, "rank_prefix_matrix must have shape [num_ranks, num_ranks]");
+    const bool compact_prefix = use_udma && rank_prefix_matrix.dim() == 1;
+    TORCH_CHECK(compact_prefix || rank_prefix_matrix.dim() == 2,
+                "expected rank prefix matrix or UDMA receiving column");
     TORCH_CHECK(channel_prefix_matrix.dim() == 2, "channel_prefix_matrix must have shape [num_ranks, num_channels]");
     TORCH_CHECK(send_head.dim() == 2, "send_head must have shape [num_tokens, num_ranks]");
     TORCH_CHECK(rank_prefix_matrix.scalar_type() == torch::kInt32, "rank_prefix_matrix must be int32");
     TORCH_CHECK(channel_prefix_matrix.scalar_type() == torch::kInt32, "channel_prefix_matrix must be int32");
     TORCH_CHECK(send_head.scalar_type() == torch::kInt32, "send_head must be int32");
     TORCH_CHECK(rank_prefix_matrix.size(0) == world_size, "rank_prefix_matrix first dim must equal world_size");
-    TORCH_CHECK(rank_prefix_matrix.size(1) == world_size, "rank_prefix_matrix second dim must equal world_size");
+    TORCH_CHECK(compact_prefix || rank_prefix_matrix.size(1) == world_size, "rank_prefix_matrix second dim must equal world_size");
     TORCH_CHECK(channel_prefix_matrix.size(0) == world_size, "channel_prefix_matrix first dim must equal world_size");
     TORCH_CHECK(send_head.size(1) == world_size, "send_head second dim must equal world_size");
     TORCH_CHECK(num_max_nvl_chunked_send_tokens > 0, "num_max_nvl_chunked_send_tokens must be greater than zero");
@@ -347,6 +349,7 @@ std::tuple<torch::Tensor, c10::optional<torch::Tensor>> Combine(
         tiling.single_source_slots = reinterpret_cast<uint64_t>(single_source_slots->data_ptr());
         tiling.num_expanded_tokens = static_cast<uint32_t>(expanded_x->size(0));
     }
+    tiling.compact_prefix = compact_prefix;
     tiling.rank = static_cast<uint32_t>(rank);
     tiling.world_size = static_cast<uint32_t>(world_size);
     tiling.num_tokens = static_cast<uint32_t>(num_tokens);

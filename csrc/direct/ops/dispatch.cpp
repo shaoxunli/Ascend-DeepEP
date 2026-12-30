@@ -7,6 +7,8 @@
 #include <limits>
 
 #include "common/types.h"
+#include "common/dispatch_output.h"
+#include "kernels/lb/notify.h"
 #include "common/fused_layout.h"
 #include "common/simt_layout.h"
 #include "common/platform.h"
@@ -327,7 +329,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
          std::vector<torch::Tensor>* public_handle, bool defer_public_expert_prefix, void* dispatch_output_control,
          const std::vector<int64_t>& launch_plan, c10::optional<torch::Tensor> cached_send_head,
          bool allow_omit_topk_output, bool layout_inputs_prepared, int64_t notify_num_aiv,
-         trace::KernelTrace* trace_sink)
+         trace::KernelTrace* trace_sink, bool prepared_lb)
 {
     DispatchHostTiming host_timing;
     trace::HostDispatchProbe probe(rank,
@@ -381,7 +383,9 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
                 "num_max_nvl_chunked_send_tokens must be smaller than num_max_nvl_chunked_recv_tokens");
 
     const bool cached_mode = cached_rank_prefix_matrix.has_value() || cached_channel_prefix_matrix.has_value();
-    const bool fused_layout = !cached_mode && public_handle != nullptr && shmem.FusedLayoutNotify();
+    const bool compact_prefix = prepared_lb || (cached_rank_prefix_matrix && cached_rank_prefix_matrix->dim() == 1);
+    TORCH_CHECK(!compact_prefix || use_udma, "compact prefixes require UDMA");
+    const bool fused_layout = !prepared_lb && !cached_mode && public_handle != nullptr && shmem.FusedLayoutNotify();
     TORCH_CHECK(!fused_layout || (use_udma && topk_idx.has_value()), "fused layout requires fresh V2 UDMA dispatch");
     const auto enabled_option = [](const char* name, bool default_value = false) {
         const char* value = std::getenv(name);
@@ -402,7 +406,13 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     host_timing.Value(DeferredPlan, deferred_plan);
     TORCH_CHECK(cached_rank_prefix_matrix.has_value() == cached_channel_prefix_matrix.has_value(),
                 "cached rank/channel prefix matrices must be passed together");
-    if (!cached_mode) {
+    if (prepared_lb) {
+        TORCH_CHECK(!cached_mode && topk_idx && public_handle && num_worst_tokens == 0 && !shmem.Recovery() &&
+                        num_tokens_per_expert && num_tokens_per_expert->dim() == 1 &&
+                        num_tokens_per_expert->scalar_type() == torch::kInt32 &&
+                        num_tokens_per_expert->numel() == (world_size == 8 ? 64 : lb::kExperts) / world_size + 1,
+                    "LB requires fresh V2 UDMA and local physical counts");
+    } else if (!cached_mode) {
         TORCH_CHECK(num_tokens_per_rank.has_value(), "num_tokens_per_rank is required for non-cached dispatch");
         TORCH_CHECK(num_tokens_per_expert.has_value(), "num_tokens_per_expert is required for non-cached dispatch");
         TORCH_CHECK(num_tokens_per_rank->dim() == 1, "num_tokens_per_rank must be one-dimensional");
@@ -507,7 +517,8 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         TORCH_CHECK(workers <= resolved_num_aiv && workers * udma_launch.qps <= ascend_deepep::udma::kQpCount,
                     "UDMA peer grouping exceeds the AIV or 32-QP pool budget");
     }
-    const int64_t num_experts = num_tokens_per_expert.has_value() ? num_tokens_per_expert->numel() : 0;
+    const int64_t num_experts = num_tokens_per_expert.has_value()
+                                    ? num_tokens_per_expert->numel() * (prepared_lb ? world_size : 1) : 0;
     TORCH_CHECK(cached_mode || num_experts > 0, "num_tokens_per_expert must not be empty");
     TORCH_CHECK(num_tokens <= std::numeric_limits<int32_t>::max(), "num_tokens must fit int32 dispatch tiling");
     TORCH_CHECK(hidden <= std::numeric_limits<int32_t>::max(), "hidden must fit int32 dispatch tiling");
@@ -564,14 +575,20 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
     notify_workspace_bytes = static_cast<std::size_t>(reserved_notify_workspace_bytes);
 
     auto int_options = is_token_in_rank.options().dtype(torch::kInt32);
+    if (prepared_lb) {
+        TORCH_CHECK(num_channels == lb::kCores && num_tokens <= lb::kMaxTokens && num_topk <= 16 &&
+                        lb::valid(lb::Params{world_size, rank, int(num_tokens), 0, 0, 0, int(num_topk)}),
+                    "LB requires 32 channels and a supported routing shape");
+    }
     auto rank_prefix_matrix = cached_rank_prefix_matrix.has_value()
                                   ? *cached_rank_prefix_matrix
-                                  : allocator.Empty({world_size, world_size}, int_options);
+                                  : compact_prefix ? allocator.Empty({world_size}, int_options)
+                                                   : allocator.Empty({world_size, world_size}, int_options);
     auto channel_prefix_matrix = cached_channel_prefix_matrix.has_value()
                                      ? *cached_channel_prefix_matrix
                                      : allocator.Empty({world_size, num_channels}, int_options);
-    TORCH_CHECK(rank_prefix_matrix.dim() == 2 && rank_prefix_matrix.size(0) == world_size &&
-                    rank_prefix_matrix.size(1) == world_size,
+    TORCH_CHECK(rank_prefix_matrix.size(0) == world_size && (compact_prefix ||
+                    (rank_prefix_matrix.dim() == 2 && rank_prefix_matrix.size(1) == world_size)),
                 "rank_prefix_matrix must have shape [world_size, world_size]");
     TORCH_CHECK(channel_prefix_matrix.dim() == 2 && channel_prefix_matrix.size(0) == world_size &&
                     channel_prefix_matrix.size(1) == num_channels,
@@ -751,6 +768,7 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         tiling.notify_topk_idx = reinterpret_cast<uint64_t>(topk_idx->data_ptr());
         tiling.notify_expert_partials = reinterpret_cast<uint64_t>(fused_partials->data_ptr());
     }
+    tiling.compact_prefix = compact_prefix;
     tiling.instance_id = shmem.InstanceId();
     if (use_udma) tiling.npu_timeout_cycles = shmem.NpuTimeoutCycles();
     if (public_handle != nullptr) {
@@ -895,6 +913,23 @@ Dispatch(torch::Tensor x, c10::optional<torch::Tensor> x_scales, c10::optional<t
         if (rebuild_cached_plan)
             LaunchCachedDispatchPlanKernel(is_token_in_rank, *dispatch_plan, send_head, notify_tiling,
                                            shmem.FftsAddr());
+    } else if (prepared_lb) {
+        // Only temporary inputs live in the scratch allocation. The stable
+        // list, head, prefixes and counts belong to this dispatch handle.
+        StreamAllocator temporary(c10::nullopt);
+        auto scratch = temporary.Empty({(lb::kCores + 1) * world_size}, int_options);
+        auto* partial = scratch.data_ptr<int32_t>();
+        auto* pub = reinterpret_cast<lb::Publication*>(static_cast<uint8_t*>(dispatch_output_control) +
+                                                       udma::LbPublicationOffset(world_size));
+        const lb::Params params{world_size, rank, int(num_tokens), 0, shmem.InstanceId(), shmem.FftsAddr(), int(num_topk)};
+        lb::notify(c10_npu::getCurrentNPUStream().stream(), params, pub,
+                   {uintptr_t(is_token_in_rank.data_ptr()), uintptr_t(num_tokens_per_expert->data_ptr()),
+                    uintptr_t(partial), uintptr_t(partial + lb::kCores * world_size), uintptr_t(dispatch_plan->data_ptr()),
+                    uintptr_t(send_head.data_ptr()), uintptr_t(channel_prefix_matrix.data_ptr()),
+                    uintptr_t(recv_channel_prefix_matrix.data_ptr()), uintptr_t(rank_prefix_matrix.data_ptr()),
+                    uintptr_t(notify_num_recv_tokens.data_ptr()), uintptr_t(notify_num_recv_tokens_per_expert.data_ptr()),
+                    tiling.v2_rank_prefix, tiling.v2_expert_prefix, uint32_t(expert_alignment), 0, 0},
+                   reinterpret_cast<int32_t*>(tiling.notify_host_counts));
     } else {
         LaunchNotifyDispatchKernel(*num_tokens_per_rank, *num_tokens_per_expert, is_token_in_rank, rank_prefix_matrix,
                                    channel_prefix_matrix, recv_channel_prefix_matrix, notify_num_recv_tokens,

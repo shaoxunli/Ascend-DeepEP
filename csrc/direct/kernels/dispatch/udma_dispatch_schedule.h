@@ -52,7 +52,7 @@ __aicore__ inline DispatchPrefixCache LoadDispatchPrefixes(Resource& resource, S
     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
     const AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
     if (td.rank) {
-        AscendC::DataCopyPad(cache.rank_row, ranks[uint64_t(td.rank - 1U) * td.world_size],
+        AscendC::DataCopyPad(cache.rank_row, ranks[0],
             AscendC::DataCopyExtParams{1, td.world_size * uint32_t(sizeof(int32_t)), 0, 0, 0}, pad);
     }
     for (uint32_t p = 0; p < sender.Count(); ++p) {

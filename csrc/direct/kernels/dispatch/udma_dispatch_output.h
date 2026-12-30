@@ -25,7 +25,7 @@ __simt_vf__ __launch_bounds__(128) inline void PublishDispatchOutput(
     __gm__ uint8_t* control, uint32_t rank, uint32_t world, uint64_t epoch, uint64_t x, uint64_t scales, uint32_t rows,
     uint32_t actual_rows, uint32_t x_bytes, uint32_t scale_bytes, uint32_t instance_id,
     uint64_t src, uint64_t weights, uint32_t src_bytes, uint32_t weight_bytes,
-    uint64_t topk, uint32_t topk_bytes)
+    uint64_t topk, uint32_t topk_bytes, const __gm__ int32_t* inclusive, __gm__ int32_t* offsets)
 {
     simt::aclshmemx_instance_ctx_set(instance_id);
     const uint64_t payload_bytes = uint64_t(rows) * x_bytes;
@@ -58,6 +58,9 @@ __simt_vf__ __launch_bounds__(128) inline void PublishDispatchOutput(
             simt::aclshmem_uint64_p(slot + kOutputWeightWord, weights, peer);
             simt::aclshmem_uint64_p(slot + kOutputTopkWord, topk, peer);
         }
+        if (inclusive) {
+            simt::aclshmem_int32_p(offsets + rank, peer ? inclusive[peer - 1] : 0, peer);
+        }
         // Never assume the descriptor is atomically visible as one cache line.
         asc_threadfence();
         simt::aclshmem_uint64_p(slot + kOutputEpochWord, epoch, peer);
@@ -72,7 +75,7 @@ __aicore__ inline void PrepareDispatchOutput(
     Resource& resource, uint64_t control, uint32_t rank, uint32_t world, GM_ADDR x, GM_ADDR scales, uint32_t rows,
     uint32_t actual_rows, uint32_t x_bytes, uint32_t scale_bytes, uint32_t instance_id,
     uint64_t src, uint64_t weights, uint32_t src_bytes, uint32_t weight_bytes,
-    uint64_t topk, uint32_t topk_bytes)
+    uint64_t topk, uint32_t topk_bytes, const __gm__ int32_t* inclusive)
 {
     auto epoch = resource.template GetBufferByByte<uint64_t>(0);
     asc_vf_call<AdvanceDispatchEpoch>(
@@ -83,7 +86,8 @@ __aicore__ inline void PrepareDispatchOutput(
     asc_vf_call<PublishDispatchOutput>(
         dim3(128), reinterpret_cast<__gm__ uint8_t*>(control), rank, world, value, reinterpret_cast<uint64_t>(x),
         reinterpret_cast<uint64_t>(scales), rows, actual_rows, x_bytes, scale_bytes, instance_id,
-        src, weights, src_bytes, weight_bytes, topk, topk_bytes);
+        src, weights, src_bytes, weight_bytes, topk, topk_bytes, inclusive,
+        reinterpret_cast<__gm__ int32_t*>(control + LbOffsetsOffset(world)));
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID6);
 }

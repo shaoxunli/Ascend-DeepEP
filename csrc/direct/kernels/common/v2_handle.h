@@ -27,14 +27,14 @@ __simt_vf__ __launch_bounds__(128) inline void V2HandleCountsVf(
 __simt_vf__ __launch_bounds__(128) inline void V2HandleSourceVf(
     const __gm__ int32_t* ranks, const __gm__ int32_t* source, const __gm__ topk_idx_t* topk,
     __gm__ int32_t* output, uint32_t rank, uint32_t world, uint32_t capacity, uint32_t k,
-    uint32_t rows, uint32_t core, uint32_t cores)
+    uint32_t rows, uint32_t core, uint32_t cores, bool compact = false)
 {
     const uint32_t groups = (rows + 7) / 8;
     const uint32_t per_core = (groups + cores - 1) / cores;
     const uint32_t begin = core * per_core * 8;
     const uint32_t limit = (core + 1) * per_core * 8;
     const uint32_t end = limit < rows ? limit : rows;
-    const int32_t valid = ranks[uint64_t(world - 1) * world + rank];
+    const int32_t valid = ranks[compact ? world - 1 : uint64_t(world - 1) * world + rank];
     uint32_t source_rank = 0;
     for (uint32_t row = begin + threadIdx.x; row < end; row += 128) {
         const uint64_t base = uint64_t(row) * (k + 2);
@@ -42,7 +42,7 @@ __simt_vf__ __launch_bounds__(128) inline void V2HandleSourceVf(
             output[base + col] = -1;
         if (row >= uint32_t(valid))
             continue;
-        while (row >= uint32_t(ranks[uint64_t(source_rank) * world + rank]))
+        while (row >= uint32_t(ranks[compact ? source_rank : uint64_t(source_rank) * world + rank]))
             ++source_rank;
         uint32_t master = 0;
         while (master < k && topk[uint64_t(row) * k + master] < 0)

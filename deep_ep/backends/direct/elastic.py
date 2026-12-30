@@ -43,6 +43,27 @@ _MAX_SHMEM_INTRANODE_RANKS = 1024
 _MAX_TOPK = 128
 
 
+class LBPlan:
+    """Read-only device routing for a fresh Dispatch on the same Buffer."""
+
+    def __init__(self, token, ep_size, num_experts, outputs):
+        self._buffer_token = token
+        self.logical_num_experts = num_experts
+        self.physical_num_experts = num_experts + ep_size
+        self.physical_topk_idx, self._mask, self.local_expert_counts, packed = outputs
+        self.redundancy_mapping = packed[:ep_size]
+        self.transfer_blocks = packed[ep_size : 2 * ep_size]
+        self.status = packed[2 * ep_size :]
+        self.triggered = self.status[3]
+        self._versions = self._current_versions()
+
+    def _current_versions(self):
+        return tuple(
+            (id(t), None if t.is_inference() else t._version)
+            for t in (self.physical_topk_idx, self._mask, self.local_expert_counts, self.status)
+        )
+
+
 class EPHandle:
     """Routing metadata returned by DeepEP-compatible dispatch APIs."""
 
@@ -676,6 +697,43 @@ class ElasticBuffer(BufferLifecycle):
         _validate_nonnegative_int("num_sms", num_sms)
         return 0
 
+    def lb_get_redundancy_mapping(
+        self,
+        topk_idx: Any,
+        num_experts: int,
+        num_redundant_experts: int = 1,
+        token_alignment: int = 128,
+        load_tolerance: float = 0.01,
+        previous_event: Optional[EventHandle] = None,
+    ) -> LBPlan:
+        """Collectively prepare physical routes with the same settings on every rank.
+
+        Each row contains distinct logical IDs or -1. EP8 uses 64 experts and K=8/16.
+        EP64/128/256/512 use 1024 experts and K=8. Consume the read-only plan
+        with a fresh dispatch before preparing another batch on this Buffer.
+        """
+        import torch
+
+        self._ensure_alive()
+        if self.transport != "udma" or self.enable_fast_recovery or _is_capturing():
+            raise NotImplementedError("LB requires eager UDMA with recovery disabled")
+        if num_redundant_experts != 1 or token_alignment != 128:
+            raise ValueError("LB requires one replica slot per rank and token_alignment=128")
+        if not isinstance(load_tolerance, (int, float)) or not 0 <= load_tolerance <= 1:
+            raise ValueError("load_tolerance must be in [0, 1]")
+        if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2 or topk_idx.dtype != torch.int64:
+            raise ValueError("logical topk_idx must be an int64 matrix")
+        if self.num_topk and self.num_topk != topk_idx.shape[1]:
+            raise ValueError("logical topk_idx width must match the Buffer")
+        if self.num_max_tokens_per_rank and topk_idx.shape[0] > self.num_max_tokens_per_rank:
+            raise ValueError("logical topk_idx exceeds Buffer capacity")
+        dependency = previous_event or _try_record_event(None)
+        with _use_stream_after_event(self._communication_stream, dependency):
+            outputs = self._native.prepare_load_balance(topk_idx, num_experts, round(load_tolerance * 10000))
+        _record_recv_outputs_on_current_stream(*outputs)
+        self._finish_comm_event(False, tuple(outputs))
+        return LBPlan(self._handle_token, self.num_ranks, num_experts, outputs)
+
     def dispatch(
         self,
         x: Union[Any, Tuple[Any, Any]],
@@ -699,9 +757,12 @@ class ElasticBuffer(BufferLifecycle):
         use_tma_aligned_col_major_sf: bool = False,
         notify_num_sms: Optional[int] = None,
         permute_num_sms: int = 0,
+        lb_plan: Optional[LBPlan] = None,
     ) -> Tuple[Any, Optional[Any], Optional[Any], EPHandle, EventOverlap]:
         """Dispatch through the intranode kernel, optionally expanding rows.
 
+        lb_plan supplies prepared physical routes and replaces layout/notify.
+        For cached calls pass only the original handle and matching do_expand.
         num_sms selects communication AIVs. permute_num_sms independently selects
         expansion AIVs; zero uses all available device AIVs. notify_num_sms
         selects fresh notify AIVs/logical channels (default 32 for UDMA
@@ -755,6 +816,19 @@ class ElasticBuffer(BufferLifecycle):
             raise ValueError("FP8 input must match use_fp8_dispatch")
 
         cached_mode = handle is not None
+        if lb_plan is not None:
+            if not isinstance(lb_plan, LBPlan) or lb_plan._buffer_token is not self._handle_token or cached_mode:
+                raise ValueError("lb_plan must belong to this Buffer and requires fresh dispatch")
+            if lb_plan._current_versions() != lb_plan._versions:
+                raise ValueError("LB plan tensors must remain unchanged")
+            if topk_idx is not None and topk_idx is not lb_plan.physical_topk_idx:
+                raise ValueError("topk_idx must be the physical routes in lb_plan")
+            if num_experts is not None and num_experts != lb_plan.physical_num_experts:
+                raise ValueError("num_experts must match the physical LB layout")
+            if do_cpu_sync is False or _is_capturing():
+                raise NotImplementedError("fresh LB dispatch requires eager do_cpu_sync=True")
+            topk_idx = lb_plan.physical_topk_idx
+            num_experts = lb_plan.physical_num_experts
         if cached_mode:
             self._validate_handle(handle)
             if do_expand != handle.do_expand:
@@ -876,6 +950,10 @@ class ElasticBuffer(BufferLifecycle):
         if do_expand and (self._use_early_single_source_combine or self._unpermute_pipeline_chunk_tokens):
             raise ValueError("expanded dispatch/combine requires contiguous serial aggregation")
         notify_args = (resolved_notify_sms,) if split_notify else ()
+        if lb_plan is not None:
+            if resolved_notify_sms != 32:
+                raise ValueError("LB dispatch requires 32 logical channels")
+            notify_args = (resolved_notify_sms, [lb_plan._mask, lb_plan.local_expert_counts])
         policy = (
             self._udma_auto_policy.for_launch(
                 resolved_num_sms,
@@ -892,7 +970,7 @@ class ElasticBuffer(BufferLifecycle):
         if not cached_mode and self.num_max_tokens_per_rank == 0:
             self.num_max_tokens_per_rank = resolved_capacity
 
-        fused_layout = "1" if self.fused_layout_notify and not cached_mode else "0"
+        fused_layout = "1" if self.fused_layout_notify and not cached_mode and lb_plan is None else "0"
         # Independent V2 layout follows dispatch's resolved core count by default.
         # Explicit fusion owns layout itself; it needs no separate layout launch.
         simt_layout = (
@@ -952,7 +1030,7 @@ class ElasticBuffer(BufferLifecycle):
                 if probe is not None:
                     probe.mark("stream_entered")
                     probe.mark("layout_begin")
-                host_entry = (
+                host_entry = lb_plan is not None or (
                     not cached_mode
                     and fused_layout == "0"
                     and host_entry_option == "1"
@@ -1243,6 +1321,12 @@ class ElasticBuffer(BufferLifecycle):
             handle.num_channels = resolved_notify_sms
             handle._dispatch_plan = dispatch_plan
             handle._permute_layout = permute_layout
+            if lb_plan is not None:
+                handle.logical_num_experts = lb_plan.logical_num_experts
+                handle.redundancy_mapping = lb_plan.redundancy_mapping
+                handle.transfer_blocks = lb_plan.transfer_blocks
+                handle.lb_status = lb_plan.status
+                handle.recv_rank_inclusive = rank_prefix_matrix
 
         if probe is not None:
             probe.mark("handle_end")

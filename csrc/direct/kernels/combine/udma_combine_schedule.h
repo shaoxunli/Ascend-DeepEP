@@ -46,8 +46,8 @@ __aicore__ inline void CombineRemoteImpl(
     uint32_t remaining = 0;
     for (uint32_t p = 0; p < sender.Count(); ++p) {
         const uint32_t peer = sender.Rank(p);
-        row[p] = peer ? rank_gm.GetValue((peer - 1) * td.world_size + td.rank) : 0;
-        end[p] = rank_gm.GetValue(peer * td.world_size + td.rank);
+        row[p] = peer ? rank_gm.GetValue(ascend_deepep::SourcePrefixIndex(td, peer - 1)) : 0;
+        end[p] = rank_gm.GetValue(ascend_deepep::SourcePrefixIndex(td, peer));
         // Split the original peer row interval, retaining src_idx and output addresses.
         const uint32_t begin = row[p], length = end[p] - begin;
         peer_begin[p] = begin;
@@ -142,8 +142,8 @@ __aicore__ inline void CombineRemoteImpl(
             sender.Flush();
             for (uint32_t p = 0; p < sender.Count(); ++p) {
                 const uint32_t peer = sender.Rank(p);
-                const uint32_t base = peer ? rank_gm.GetValue((peer - 1) * td.world_size + td.rank) : 0;
-                const uint32_t length = rank_gm.GetValue(peer * td.world_size + td.rank) - base;
+                const uint32_t base = peer ? rank_gm.GetValue(ascend_deepep::SourcePrefixIndex(td, peer - 1)) : 0;
+                const uint32_t length = rank_gm.GetValue(ascend_deepep::SourcePrefixIndex(td, peer)) - base;
                 const uint32_t lane = core % td.udma_workers_per_peer;
                 const uint32_t begin = base + uint64_t(length) * lane / td.udma_workers_per_peer;
                 const uint32_t finish = base + uint64_t(length) * (lane + 1U) / td.udma_workers_per_peer;

@@ -75,7 +75,7 @@ struct alignas(8) DispatchLayoutTilingData {
     FIELD(uint32_t, num_output_tokens)                                                            \
     FIELD(uint32_t, needs_notify_entry_barrier)                                                   \
     FIELD(uint32_t, needs_x_scales_pack)                                                          \
-    FIELD(uint32_t, reserved)                                                                     \
+    FIELD(uint32_t, compact_prefix)                                                                     \
     FIELD(uint64_t, scale_token_stride)                                                           \
     FIELD(uint64_t, scale_hidden_stride)                                                          \
     FIELD(uint64_t, notify_workspace_offset)                                                      \
@@ -153,6 +153,7 @@ struct alignas(8) DispatchTilingData {
 
 struct alignas(8) CombineTilingData {
     uint64_t combine_device_trace = 0;
+    uint32_t compact_prefix = 0;
     uint32_t rank;
     uint32_t world_size;
     uint32_t num_tokens;
@@ -208,6 +209,13 @@ struct alignas(8) CombineTilingData {
     uint64_t kernel_trace_seq = 0;
     RecoveryTicket recovery;
 };
+
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+__aicore__ inline uint32_t SourcePrefixIndex(const CombineTilingData& td, uint32_t src)
+{
+    return td.compact_prefix ? src : src * td.world_size + td.rank;
+}
+#endif
 
 struct alignas(8) PermuteTilingData {
     uint32_t num_recv_tokens;

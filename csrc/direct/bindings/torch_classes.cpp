@@ -158,6 +158,7 @@ static auto buffer_runtime_registry =
               torch::arg("defer_public_expert_prefix") = false,
               torch::arg("launch_plan") = std::vector<int64_t>{},
               torch::arg("notify_num_aiv") = 0})
+        .def("prepare_load_balance", &BufferRuntime::PrepareLoadBalance)
         .def("intranode_dispatch_from_topk", &BufferRuntime::IntranodeDispatchFromTopk, "",
              {torch::arg("x"), torch::arg("x_scales"), torch::arg("topk_idx"), torch::arg("topk_weights"),
               torch::arg("num_experts"), torch::arg("expert_alignment"), torch::arg("num_worst_tokens"),
@@ -165,7 +166,8 @@ static auto buffer_runtime_registry =
               torch::arg("num_max_nvl_chunked_recv_tokens"), torch::arg("allocation_stream_id"),
               torch::arg("num_max_tokens_per_rank"), torch::arg("udma_peers_per_worker"),
               torch::arg("udma_wqes_per_visit"), torch::arg("defer_public_expert_prefix"), torch::arg("launch_plan"),
-              torch::arg("simt_layout"), torch::arg("notify_num_aiv") = 0})
+              torch::arg("simt_layout"), torch::arg("notify_num_aiv") = 0,
+              torch::arg("lb_layout") = std::vector<torch::Tensor>{}})
         .def("intranode_combine", &BufferRuntime::IntranodeCombine, "",
              {torch::arg("x"), torch::arg("topk_weights"), torch::arg("bias_0"), torch::arg("bias_1"),
               torch::arg("src_idx"), torch::arg("rank_prefix_matrix"), torch::arg("channel_prefix_matrix"),

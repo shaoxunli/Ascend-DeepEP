@@ -58,8 +58,8 @@ __aicore__ inline void CombineRemoteWeights(
     ranks.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rank_prefix));
     for (uint32_t peer = 0; peer < td.world_size; ++peer) {
         if (peer == td.rank) continue; // Existing local-copy path owns self.
-        const uint32_t begin = peer ? ranks.GetValue((peer - 1U) * td.world_size + td.rank) : 0;
-        const uint32_t end = ranks.GetValue(peer * td.world_size + td.rank);
+        const uint32_t begin = peer ? ranks.GetValue(ascend_deepep::SourcePrefixIndex(td, peer - 1U)) : 0;
+        const uint32_t end = ranks.GetValue(ascend_deepep::SourcePrefixIndex(td, peer));
         if (uint64_t(begin) + worker >= end) continue;
         asc_vf_call<CombineWeightsVf>(dim3(128), reinterpret_cast<__gm__ float*>(weights),
             reinterpret_cast<__gm__ int32_t*>(src_idx), workspace, begin, end, worker, workers,

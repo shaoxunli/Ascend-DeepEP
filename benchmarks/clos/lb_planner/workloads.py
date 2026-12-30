@@ -9,9 +9,9 @@ DISTRIBUTIONS = ("mild", "heavy", "rank_hot", "mixed")
 EPS = (64, 128, 256, 512)
 
 
-def validate(counts):
-    if len(counts) != EXPERTS or any(type(x) is not int or x < 0 for x in counts):
-        raise ValueError("expected 1024 nonnegative integer global expert counts")
+def validate(counts, experts=EXPERTS):
+    if len(counts) != experts or any(type(x) is not int or x < 0 for x in counts):
+        raise ValueError(f"expected {experts} nonnegative integer global expert counts")
     if sum((x + ALIGN - 1) // ALIGN for x in counts) >= 1 << 20:
         raise ValueError("the total number of aligned blocks must be below 2^20")
 
@@ -105,12 +105,13 @@ class Plan:
 
 def reference(counts, ep, bp):
     """Full scan of eligible donors. No masks, cached keys or final-peak reconstruction."""
-    validate(counts)
-    if ep not in EPS or not 0 <= bp <= 10000:
+    experts = 64 if ep == 8 else EXPERTS
+    validate(counts, experts)
+    if ep not in (8, *EPS) or not 0 <= bp <= 10000:
         raise ValueError("invalid EP or tolerance")
-    home = EXPERTS // ep
+    home = experts // ep
     blocks = [(x + ALIGN - 1) // ALIGN for x in counts]
-    loads = [sum(blocks[i:i + home]) for i in range(0, EXPERTS, home)]
+    loads = [sum(blocks[i:i + home]) for i in range(0, experts, home)]
 
     def largest(r):
         return max(range(r * home, (r + 1) * home), key=blocks.__getitem__)

@@ -1,5 +1,7 @@
 # global_clos 单卡负载均衡 Planner
 
+正式 V2 Dispatch 和 Combine 的接入、精度测试与性能对照见 [EP8 八卡验证](EP8.md)。
+
 对比原版 Notify 和负载均衡串联路径，请使用 [统计、规划与 Notify 联合测试](notify/design.md)。该测试还校验物理路由、去重发送列表和连续接收偏移。
 
 从本卡 TopK 开始实测，请使用 [Expert Statistics 与 Planner 串联测试](PIPELINE.md)。运行 `./run.sh --pipeline --ep 64 128 --cases 12 --msprof` 可分别查看触发和未触发两组结果。单卡回放不计跨卡传输。以下命令不加 `--pipeline` 时，仅测已知全组计数的 Planner。

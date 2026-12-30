@@ -1,6 +1,6 @@
 # 950DT 上的统计、规划和 Notify 联合测试
 
-适用范围为 fresh、TopK8（int64，-1 跳过）、每卡 0 到 8192 行、1024 个逻辑专家、32 个 Channel、EP64/128/256/512、每张卡一个副本槽。保留原有 CLOS planner 的触发阈值和最佳前缀。只测通信前的路由准备，生产 Dispatch 和 Combine 的消费端保持原样。
+适用范围为 fresh、TopK8（int64，-1 跳过）、每卡 0 到 8192 行、1024 个逻辑专家、32 个 Channel、EP64/128/256/512、每张卡一个副本槽。保留原有 CLOS planner 的触发阈值和最佳前缀。本基准只测通信前的路由准备。生产通信使用相同的内核源码，另见 [EP8 完整通信验证](../EP8.md)。
 
 ## 运行
 
@@ -60,7 +60,7 @@ ASCEND_RT_VISIBLE_DEVICES="$FREE_CARD" python3 -B bench_notify.py \
 3. `lb_notify_from_plan_enqueue(stream,p,work,symmetric,host_counts)` 接续上一步，参数与流保持一致。result 内的 send 为各目的卡的通道累计行数，recv 为各来源的通道起始行。inclusive 和 starts 分别为来源的累计结束位置和起始行，区间为左闭右开。total[0] 为精确的 Rank 去重接收量。host_counts 可传空指针，使用 result.packed。若提供映射缓冲区，需 32 字节对齐，至少 32 个 int32，每次使用前由调用方清零。
 4. `lb_notify_enqueue(stream,p,topk,work,symmetric,host_counts)` 直接串联上述两步。返回 0 表示参数校验通过且已提交调用，异步执行结果由调用方检查流完成状态。工作区使用到消费者完成为止。每次读取全局直方图后必须有对应的 Notify，不能跳过或与下一轮交错。
 
-这里实现到接收地址分配所需的元数据。后续生产接入须把 starts 随接收地址按来源发布，并在消费旧 rank_prefix_matrix 的 Dispatch、Combine 和缓存句柄路径适配新格式。当前基准没有向已有 Python API 替换句柄。
+生产路径将接收前缀保存为一维数组，发布接收地址时把每个来源的写入起点写到对端。原版对照继续使用完整前缀矩阵。
 
 ## 局部序号
 

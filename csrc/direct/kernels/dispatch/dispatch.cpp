@@ -473,7 +473,7 @@ __aicore__ inline void DispatchMteKernelImpl(
             reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(symmetric_buffer + tiling.topk_idx_buffer_offset),
             reinterpret_cast<__gm__ int32_t*>(tiling.v2_src_metadata),
             tiling.rank, tiling.world_size, tiling.num_max_tokens_per_rank / tiling.world_size, tiling.num_topk,
-            tiling.num_output_tokens, uint32_t(core_idx), uint32_t(core_num));
+            tiling.num_output_tokens, uint32_t(core_idx), uint32_t(core_num), false);
         AscendC::PipeBarrier<PIPE_V>();
         asc_vf_call<ascend_deepep::V2HandleSlotsVf>(dim3(128),
             reinterpret_cast<__gm__ ascend_deepep::topk_idx_t*>(topk_idx),
