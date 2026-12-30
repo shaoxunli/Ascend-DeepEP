@@ -149,13 +149,28 @@ struct Runner {
             values += n;
             cap -= n;
         };
+        // The CPU oracle sees the private matrices. Also check every
+        // published column, including those never read by the replay rank.
+        auto emit_prefix = [&](const int32_t* from, size_t offset, size_t n, const char* name) {
+            const int32_t* result = values;
+            emit(from,n);
+            std::vector<int32_t> published(n);
+            const size_t bytes = n * sizeof(int32_t);
+            ACL(aclrtMemcpy(published.data(),bytes,local + offset,bytes,ACL_MEMCPY_DEVICE_TO_HOST));
+            for (size_t i = 0; i < n; ++i) {
+                if (published[i] == result[i]) continue;
+                std::fprintf(stderr, "%s[%zu] published %d, private %d\n", name, i, published[i], result[i]);
+                throw std::runtime_error("published prefix mismatch");
+            }
+        };
         emit(o.total,1);
         emit(o.experts,home);
         emit(o.aligned,home);
         emit(o.packed,home+1);
         emit(o.inclusive,p.ep);
         emit(o.send_counts,p.ep);
-        emit(o.send,p.ep*kCores);
+        const size_t channel_offset = mode == 2 ? offsetof(Publication,channels) : size_t(p.ep)*p.ep*sizeof(int32_t);
+        emit_prefix(o.send,channel_offset,p.ep*kCores,"channel_prefix");
         emit(o.recv,p.ep*kCores);
         emit(w->mask,length/4);
         emit(o.head,length);
@@ -169,7 +184,7 @@ struct Runner {
             emit(w->plan,2*p.ep+kStatus);
             emit(w->physical,2*p.tokens*kTopK);
         } else {
-            emit(orig->prefix,p.ep*p.ep);
+            emit_prefix(orig->prefix,0,p.ep*p.ep,"rank_prefix");
         }
         if (cap) throw std::runtime_error("unexpected result shape");
     }

@@ -18,13 +18,16 @@ static_assert(kPlanChunksOffset + kPlanMaxChunks * sizeof(int32_t) <= platform::
 __simt_vf__ __launch_bounds__(128) inline void CountDispatchChunksVf(
     const __ubuf__ uint8_t* routes, __ubuf__ int32_t* chunks, uint32_t world, uint32_t tokens, uint32_t per_peer)
 {
+    // Adjacent lanes read adjacent destinations in a token row. Preserve
+    // the peer-major chunk storage used by the stable per-peer prefix.
     for (uint32_t task = threadIdx.x; task < world * per_peer; task += 128) {
-        const uint32_t peer = task / per_peer;
-        const uint32_t begin = (task % per_peer) * kPlanChunkTokens;
+        const uint32_t peer = task % world;
+        const uint32_t chunk = task / world;
+        const uint32_t begin = chunk * kPlanChunkTokens;
         int32_t count = 0;
         for (uint32_t t = begin; t < tokens && t < begin + kPlanChunkTokens; ++t)
             count += routes[t * world + peer] != 0;
-        chunks[task] = count;
+        chunks[peer * per_peer + chunk] = count;
     }
 }
 
@@ -49,9 +52,10 @@ __simt_vf__ __launch_bounds__(128) inline void ScatterDispatchPlanVf(
     uint32_t per_peer)
 {
     for (uint32_t task = threadIdx.x; task < world * per_peer; task += 128) {
-        const uint32_t peer = task / per_peer;
-        const uint32_t first = (task % per_peer) * kPlanChunkTokens;
-        int32_t count = chunks[task];
+        const uint32_t peer = task % world;
+        const uint32_t chunk = task / world;
+        const uint32_t first = chunk * kPlanChunkTokens;
+        int32_t count = chunks[peer * per_peer + chunk];
         const uint64_t base = (uint64_t(peer) * channels + channel) * stride;
         for (uint32_t t = first; t < tokens && t < first + kPlanChunkTokens; ++t) {
             const uint64_t index = uint64_t(begin + t) * world + peer;

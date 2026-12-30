@@ -28,6 +28,17 @@ ASCEND_RT_VISIBLE_DEVICES="$FREE_CARD" python3 -B bench_notify.py \
 
 两条对照路径直接编译仓库中的原版 Layout 和 Notify 源文件。仅回放构建把 SHMEM 地址映射到本卡预置的各来源行，把全卡同步替换成本卡 AIV 同步。原版和新版的本来源行均由设备实时生成，其余来源按各自实际路由生成。所有路径均将 count+1 写入设备缓冲区。未计入跨卡互联、慢卡等待、Host 轮询和内存分配、专家参数搬运及 Dispatch 数据发送。不同输入轮换测量顺序。计时排除回放准备、清零、校验和 D2H。
 
+## P0 优化后的对照基线
+
+`notify` 和 `layout_notify` 直接使用当前分支的原版 Notify，包含以下分核优化。复测时要一起重编原版和负载均衡路径，避免混用历史计时。
+
+- 32 个 AIV 先收齐来源计数。Rank 前缀按目的列块分配给各核，每列仍按来源顺序累加。EP512 每片 32 列，0 到 15 号 AIV 并行处理 16 片，完整的私有矩阵和对称区矩阵都保留。
+- Channel 前缀按每组 8 个目的 Rank 划分，各核从全部 Channel 取出自己负责的列，写入对应的目的行。EP512 每核负责 16 个目的 Rank。对于未按 8 个 int32 对齐的 Rank 行，保留单核写入，避免相邻列块共享写入粒度。
+- 最后一个 AIV 归约专家计数，和前面的 Rank 列块并行。结果仍在原有核间汇合点之后使用，不增加全卡同步。
+- 两条路径共用发送列表生成逻辑。计数和写入阶段的相邻线程处理同一 Token 分块的相邻目的 Rank，分块前缀仍按目的 Rank 和 Token 顺序保存。Rank 去重、发送顺序和 `send_head` 布局保持不变。
+
+每组计时结束后，回放程序核对私有矩阵与对称区发布的全部有效列，再用 CPU 参考结果校验返回值。主对比看 `delta_notify_us`，即从逻辑 TopK 开始的负载均衡串联耗时减去已有 Layout 时的原版 Notify 耗时。两条路径都从逻辑 TopK 开始时看 `delta_layout_notify_us`。两列增量均按同一输入配对计算。
+
 ## 分布式入口
 
 设置 SHMEM_ROOT 指向提供 include、src、lib 的 Ascend SHMEM SDK，执行 `bash build.sh shmem`，得到 build/lb-notify-shmem/liblb_notify_shmem.so。该模式使用真实的 aclshmem_ptr 和 aclshmemx_sync_vec_all。调用方初始化与 EP 等大的 SHMEM 实例，所有 Rank 按下列顺序调用，不要与其他 collective 交错。

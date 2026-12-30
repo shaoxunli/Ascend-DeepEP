@@ -242,20 +242,26 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     const int32_t rank_begin_block = core_idx * rank_blocks_per_core + NotifyIntMin(core_idx, rank_extra_blocks);
     const int32_t rank_begin = rank_begin_block * kNotifyInt32AlignElems;
     const int32_t rank_worker_elems = rank_worker_blocks * kNotifyInt32AlignElems;
+    // Compact, unaligned rank rows can share a store granule across writers.
+    // Keep a single writer for both prefix matrices in that case.
+    const bool aligned_rows = world_size == rank_stride;
     const uint64_t channel_matrix_elems = static_cast<uint64_t>(num_channels) * rank_stride;
     if (channel_matrix_elems <= kMaxVectorTileElems) {
-        if (core_idx == 0) {
-            // Batch the small channel matrix instead of issuing one aligned
-            // rank-vector DMA and round-trip event sequence per channel.
-            const uint32_t bytes = static_cast<uint32_t>(channel_matrix_elems) * kNotifyInt32Bytes;
-            AscendC::DataCopyExtParams copy(1, bytes, 0, 0, 0);
-            AscendC::DataCopyPad(temporary_ub, channel_values_gm, copy, int32_pad_params);
+        // Each owner gathers its destination columns from every channel.
+        // The VF sees a compact [num_channels, width] tile in UB.
+        const int32_t width = aligned_rows ? rank_worker_elems : (core_idx == 0 ? rank_stride : 0);
+        if (width > 0) {
+            const uint32_t bytes = static_cast<uint32_t>(width) * kNotifyInt32Bytes;
+            const uint32_t skip = static_cast<uint32_t>(rank_stride - width) * kNotifyInt32Bytes;
+            const AscendC::DataCopyExtParams copy(static_cast<uint16_t>(num_channels), bytes, skip, 0, 0);
+            AscendC::DataCopyPad(temporary_ub, channel_values_gm[rank_begin], copy, int32_pad_params);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             asc_vf_call<ascend_deepep::PrefixAndPublishChannelsVf>(
                 dim3(128), reinterpret_cast<__ubuf__ int32_t*>(temporary_ub.GetPhyAddr()),
-                reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix), shmem_base + published_channel_prefix_offset,
-                static_cast<uint32_t>(world_size), static_cast<uint32_t>(rank_stride),
+                reinterpret_cast<__gm__ int32_t*>(channel_prefix_matrix) + rank_begin * num_channels,
+                shmem_base + published_channel_prefix_offset + rank_begin * channel_stride,
+                static_cast<uint32_t>(NotifyIntMin(width, world_size - rank_begin)), static_cast<uint32_t>(width),
                 static_cast<uint32_t>(num_channels), static_cast<uint32_t>(channel_stride));
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -430,8 +436,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
             probe_sync_ns[4] += AscendC::GetSystemCycle() - probe_sync_begin;
             ++probe_sync_calls[4];
         }
-        if (core_idx == 0) {
-            for (uint32_t begin = 0; begin < uint32_t(world_size); begin += rank_tile) {
+        // Different destinations have independent source scans. Keep each
+        // column on a single AIV for both the snapshot and in-place stores.
+        const int32_t rank_workers = aligned_rows ? core_num : 1;
+        if (core_idx < rank_workers) {
+            for (uint32_t begin = core_idx * rank_tile; begin < uint32_t(world_size); begin += rank_workers * rank_tile) {
                 const uint32_t columns = NotifyIntMin(rank_tile, world_size - begin);
                 const uint32_t stride = (columns + 7U) / 8U * 8U;
                 // GM strides are bytes; UB rows are padded to 32 bytes.
@@ -486,7 +495,9 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                     ++probe_sync_calls[6];
                 }
             }
-            if (core_idx == 0) {
+            // The last AIV can reduce experts while the lower AIVs scan
+            // rank tiles. The existing join protects both results.
+            if (core_idx == core_num - 1) {
                 const AscendC::DataCopyExtParams copy(1, world_size * expert_tile * kNotifyInt32Bytes, 0, 0, 0);
                 AscendC::DataCopyPad(temporary_ub, channel_values_gm, copy, int32_pad_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);

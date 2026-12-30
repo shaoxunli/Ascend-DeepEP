@@ -85,6 +85,34 @@ class NotifyChecks(unittest.TestCase):
                 flat[start] ^= 1
             start += ref.nbytes//4
 
+    def test_check_nonlocal_prefix_tiles_and_plan(self):
+        # Cover every 32-column boundary and a second mask tile per AIV.
+        ep = 512
+        name,i,counts = next(controls(ep,1))
+        c = make_case(ep,name,i,counts)
+        out = expected(c,False)
+        flat = np.concatenate([np.ascontiguousarray(v).ravel().view(np.int32) for v in out.values()])
+        verify(out,flat)
+        start = 0
+        for key,ref in out.items():
+            if key == "matrix":
+                # Corrupt the last source's first entry in every tile.
+                indices = (ep-1)*ep + np.arange(0,ep,32)
+            elif key == "send":
+                indices = [ref.size-1]
+            elif key == "head":
+                indices = [128*ep+31, 128*ep+32, ref.size-1]
+            elif key == "lists":
+                indices = [np.flatnonzero(ref.ravel() >= 128)[0]]
+            else:
+                indices = []
+            for index in indices:
+                flat[start+index] ^= 1
+                with self.assertRaisesRegex(AssertionError,key):
+                    verify(out,flat)
+                flat[start+index] ^= 1
+            start += ref.nbytes//4
+
 
 if __name__ == "__main__":
     unittest.main()
