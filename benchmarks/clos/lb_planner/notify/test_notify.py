@@ -11,14 +11,15 @@ from workloads import EXPERTS, synthetic
 class NotifyChecks(unittest.TestCase):
     def test_single_and_multiple_splits_in_first_tile(self):
         for ep in (64, 128, 256, 512):
-            for n in (1, 2):
+            for n in (1, 2, 3, 4, 5, 8):
                 with self.subTest(ep=ep, num_split=n):
                     c = split_case(ep, n)
                     logical, physical = c["topk"][:255], c["physical"][:255]
                     np.testing.assert_array_equal(logical < 0, physical < 0)
-                    for e in range(0, n * (EXPERTS // ep), EXPERTS // ep):
+                    for j in range(n):
+                        e = j * (EXPERTS // ep)
                         slots = physical[logical == e]
-                        self.assertEqual(len(slots), 255)
+                        self.assertEqual(len(slots), 255 - (13 * j if n > 2 else 0))
                         self.assertNotEqual(slots[127], slots[128])
                         self.assertTrue(np.all(slots[:128] == slots[0]))
                         self.assertTrue(np.all(slots[128:] == slots[-1]))

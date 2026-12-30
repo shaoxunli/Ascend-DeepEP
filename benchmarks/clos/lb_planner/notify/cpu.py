@@ -68,13 +68,16 @@ def make_case(ep, name, index, counts, bp=100, short=None, choose=None):
 
 
 def split_case(ep, num_split):
-    """Force one or two owners' boundaries inside the same AIV, with masked lanes."""
+    """Cross num_split independent replica boundaries in one partial AIV tile."""
+    if not 1 <= num_split <= K:
+        raise ValueError("one distinct expert per TopK slot at most")
     rank = ep - 1
     topk = np.full((TOKENS - 1, K), -1, dtype=np.int64)
-    # Even with two hot experts the total is 60 blocks, below the smallest EP.
-    # A one-block quota splits each expert after row 127 in the first 255-row tile.
-    rows = np.arange(30 * ALIGN - 1)
+    # Keep the target at one block. Stagger the new cases so different
+    # experts in the same warp need different prefixes at the same token.
+    hits = min(30, ep // num_split) * ALIGN - 1
     for j in range(num_split):
+        rows = np.arange(hits) + (13 * j if num_split > 2 else 0)
         topk[rows, (rows + j) % K] = j * (EXPERTS // ep)
     table = np.zeros((ep, EXPERTS), dtype=np.int32)
     table[rank] = np.bincount(topk[topk >= 0], minlength=EXPERTS)
