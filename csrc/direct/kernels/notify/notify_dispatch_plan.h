@@ -82,9 +82,11 @@ __simt_vf__ __launch_bounds__(128) inline void ScatterDispatchPlanVf(
 
 // One thread packs eight consecutive rows for four adjacent peers. Preserve
 // the byte != 0 contract even for masks whose true byte is not exactly one.
+template <uint32_t FullWorld>
 __simt_vf__ __launch_bounds__(128) inline void PackDispatchBitmapVf(
-    const __ubuf__ uint32_t* routes, __ubuf__ uint32_t* chunks, uint32_t world, uint32_t tokens, uint32_t num_chunks)
+    const __ubuf__ uint32_t* routes, __ubuf__ uint32_t* chunks, uint32_t ranks, uint32_t tokens, uint32_t num_chunks)
 {
+    const uint32_t world = FullWorld ? FullWorld : ranks;
     const uint32_t groups = world / 4U;
     for (uint32_t task = threadIdx.x; task < num_chunks * groups; task += 128) {
         const uint32_t first = (task / groups) * kPlanChunkTokens;
@@ -92,12 +94,12 @@ __simt_vf__ __launch_bounds__(128) inline void PackDispatchBitmapVf(
         uint32_t bits = 0, counts = 0;
 #pragma unroll
         for (uint32_t j = 0; j < kPlanChunkTokens; ++j) {
-            const uint32_t x = first + j < tokens ? routes[(first + j) * groups + group] : 0;
+            const uint32_t x = (FullWorld || first + j < tokens) ? routes[(first + j) * groups + group] : 0;
             // Set each byte's high bit iff nonzero. Neither addition carries across bytes.
             const uint32_t high = ((x & 0x7f7f7f7fU) + 0x7f7f7f7fU) | x;
             const uint32_t hits = (high >> 7) & 0x01010101U;
             bits |= hits << j;
-            counts += hits;
+            if constexpr (!FullWorld) counts += hits;
         }
 #pragma unroll
         for (uint32_t p = 0; p < 4; ++p) {
@@ -105,6 +107,61 @@ __simt_vf__ __launch_bounds__(128) inline void PackDispatchBitmapVf(
             chunks[task * 4 + p] = ((counts >> shift) & 255U) << 8 | ((bits >> shift) & 255U);
         }
     }
+}
+
+// Split long columns into ordered 32/64-row segments. All 512 lanes work
+// even at EP64, where a single hot peer can receive the whole 256-row tile.
+template <uint32_t World, uint32_t Rows>
+__simt_vf__ __launch_bounds__(512) inline void MergeDispatchBitmapVf(
+    const __ubuf__ uint32_t* chunks, __ubuf__ int32_t* counts, __gm__ int32_t* plan, __ubuf__ int32_t* head,
+    uint32_t channels, uint32_t channel, uint32_t stride, uint32_t begin)
+{
+    constexpr uint32_t parts = 512 / World;
+    constexpr uint32_t rows = Rows / parts;
+    static_assert(parts * World == 512 && (rows == 32 || rows == 64));
+    static_assert(Rows * World <= kBitmapRouteBytes && (World + 512) * sizeof(int32_t) <= kPlanCountBytes);
+    const uint32_t peer = threadIdx.x % World, part = threadIdx.x / World;
+    const uint32_t first = part * rows;
+    const uint64_t base = (uint64_t(peer) * channels + channel) * stride;
+    uint32_t words[rows / 32] = {};
+#pragma unroll
+    for (uint32_t j = 0; j < rows / kPlanChunkTokens; ++j)
+        words[j / 4] |= chunks[(first / kPlanChunkTokens + j) * World + peer] << ((j % 4) * 8);
+    uint32_t offset = part == 0 ? counts[peer] : 0;
+    if constexpr (parts > 1) {
+        auto* lengths = counts + World;
+        uint32_t length = offset + __popc(words[0]);
+        if constexpr (rows == 64) length += __popc(words[1]);
+        lengths[threadIdx.x] = static_cast<int32_t>(length);
+        asc_syncthreads();
+#pragma unroll
+        for (uint32_t i = 0; i < parts - 1; ++i)
+            if (i < part) offset += lengths[i * World + peer];
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < rows / 32; ++i) {
+        uint32_t bits = words[i];
+        while (bits) {
+            const uint32_t t = first + i * 32 + __ffs(static_cast<int>(bits)) - 1U;
+            bits &= bits - 1U;
+            if (head != nullptr) head[t * World + peer] = static_cast<int32_t>(offset);
+            plan[base + offset++] = static_cast<int32_t>(begin + t);
+        }
+    }
+    if (part == parts - 1) counts[peer] = static_cast<int32_t>(offset);
+    asc_threadfence();
+}
+
+template <uint32_t World>
+__aicore__ inline void DispatchFullBitmapTile(
+    const __ubuf__ uint32_t* routes, __ubuf__ uint32_t* chunks, __ubuf__ int32_t* counts, __gm__ int32_t* plan,
+    __ubuf__ int32_t* head, uint32_t channels, uint32_t channel, uint32_t stride, uint32_t begin)
+{
+    constexpr uint32_t rows = World == 64 ? 256 : kBitmapRouteBytes / World;
+    asc_vf_call<PackDispatchBitmapVf<World>>(dim3(128), routes, chunks, World, rows, rows / kPlanChunkTokens);
+    AscendC::PipeBarrier<PIPE_V>();
+    asc_vf_call<MergeDispatchBitmapVf<World, rows>>(
+        dim3(512), chunks, counts, plan, head, channels, channel, stride, begin);
 }
 
 __simt_vf__ __launch_bounds__(128) inline void PrefixDispatchBitmapVf(
@@ -153,7 +210,8 @@ __aicore__ inline void BuildBitmapDispatchPlan(
 {
     const uint32_t world = td.world_size;
     // Rounding down to a whole chunk keeps even the padded final chunk in bounds.
-    const uint32_t tile_tokens = kBitmapRouteBytes / world / kPlanChunkTokens * kPlanChunkTokens;
+    // Cap EP64 at one 256-token tile for a typical 8192-token, 32-channel launch.
+    const uint32_t tile_tokens = world == 64 ? 256 : kBitmapRouteBytes / world / kPlanChunkTokens * kPlanChunkTokens;
     auto counts = resource.template GetBufferByByte<int32_t>(0);
     auto tile = resource.template GetBufferByByte<uint8_t>(kPlanCountBytes);
     auto chunks = resource.template GetBufferByByte<uint32_t>(kBitmapChunksOffset);
@@ -184,15 +242,32 @@ __aicore__ inline void BuildBitmapDispatchPlan(
             AscendC::PipeBarrier<PIPE_V>();
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-        asc_vf_call<PackDispatchBitmapVf>(
-            dim3(128), reinterpret_cast<const __ubuf__ uint32_t*>(tile.GetPhyAddr()), packed, world, size, num_chunks);
-        AscendC::PipeBarrier<PIPE_V>();
-        asc_vf_call<PrefixDispatchBitmapVf>(
-            dim3(128), packed, reinterpret_cast<__ubuf__ int32_t*>(counts.GetPhyAddr()), world, num_chunks);
-        AscendC::PipeBarrier<PIPE_V>();
-        asc_vf_call<ScatterDispatchBitmapVf>(
-            dim3(128), packed, reinterpret_cast<__gm__ int32_t*>(plan), ordinals, world, td.num_channels, channel,
-            stride, start, num_chunks);
+        auto* mask = reinterpret_cast<const __ubuf__ uint32_t*>(tile.GetPhyAddr());
+        auto* totals = reinterpret_cast<__ubuf__ int32_t*>(counts.GetPhyAddr());
+        auto* list = reinterpret_cast<__gm__ int32_t*>(plan);
+        // Segmented tiles reuse the space immediately after the live counts.
+        switch (size == tile_tokens && td.rank_stride == world ? world : 0) {
+            case 64:
+                DispatchFullBitmapTile<64>(mask, packed, totals, list, ordinals, td.num_channels, channel, stride, start);
+                break;
+            case 128:
+                DispatchFullBitmapTile<128>(mask, packed, totals, list, ordinals, td.num_channels, channel, stride, start);
+                break;
+            case 256:
+                DispatchFullBitmapTile<256>(mask, packed, totals, list, ordinals, td.num_channels, channel, stride, start);
+                break;
+            case 512:
+                DispatchFullBitmapTile<512>(mask, packed, totals, list, ordinals, td.num_channels, channel, stride, start);
+                break;
+            default:
+                asc_vf_call<PackDispatchBitmapVf<0>>(dim3(128), mask, packed, world, size, num_chunks);
+                AscendC::PipeBarrier<PIPE_V>();
+                asc_vf_call<PrefixDispatchBitmapVf>(dim3(128), packed, totals, world, num_chunks);
+                AscendC::PipeBarrier<PIPE_V>();
+                asc_vf_call<ScatterDispatchBitmapVf>(
+                    dim3(128), packed, list, ordinals, world, td.num_channels, channel, stride, start, num_chunks);
+                break;
+        }
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         if (head != nullptr) {

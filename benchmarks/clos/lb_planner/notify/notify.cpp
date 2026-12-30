@@ -2,6 +2,7 @@
 #include "simt_api/common_functions.h"
 #include "simt_api/device_sync_functions.h"
 #include "simt_api/device_functions.h"
+#include "simt_api/device_warp_functions.h"
 #include "shmem.h"
 #include "kernels/common/ub_workspace.h"
 #include "kernels/notify/notify_dispatch_plan.h"
@@ -35,14 +36,14 @@ __simt_vf__ __launch_bounds__(128) inline void PublishVf(
     asc_threadfence();
 }
 
-__simt_vf__ __launch_bounds__(256) inline void ReceiveVf(
-    const __ubuf__ int32_t* tile, __gm__ Work* work, int first, int rows)
+// Keep the last inclusive value in the padding block after the 32 starts.
+constexpr int kReceiveStride = kCores + 8;
+static_assert(kCores == 32 && kRanks / kCores * kExperts * sizeof(int32_t) <= 65536);
+__simt_vf__ __launch_bounds__(32) inline void ReceiveTotalsVf(
+    const __ubuf__ int32_t* tile, __gm__ int32_t* incoming, int rows)
 {
-    for (int i = threadIdx.x; i < rows*kCores; i += 256) {
-        // Save each inclusive last element before converting to exclusive starts.
-        if (i % kCores == kCores-1) work->incoming[first + i/kCores] = tile[i];
-        work->result.recv[first*kCores+i] = i % kCores ? tile[i-1] : 0;
-    }
+    const int t = threadIdx.x;
+    if (t < rows) incoming[t] = tile[t*kReceiveStride + kCores];
     asc_threadfence();
 }
 
@@ -50,28 +51,25 @@ __simt_vf__ __launch_bounds__(32) inline void FinishVf(
     __ubuf__ int32_t* rows, __ubuf__ int32_t* packed, __gm__ Notify* out, int ep)
 {
     const int t = threadIdx.x, width = ep/32;
-    auto* partial = rows + ep;
-    int sum = 0;
-    for (int j = 0; j < width; ++j) sum += rows[t*width+j];
-    partial[t] = sum;
-    asc_syncthreads();
+    int local = 0;
+    for (int j = 0; j < width; ++j) local += rows[t*width+j];
+    // The whole scan fits in one warp. Every lane executes each shuffle.
+    int sum = local;
+#pragma unroll
     for (int gap = 1; gap < 32; gap *= 2) {
-        int extra = t >= gap ? partial[t-gap] : 0;
-        asc_syncthreads();
-        sum += extra;
-        partial[t] = sum;
-        asc_syncthreads();
+        const int extra = asc_shfl_up(sum, gap, 32);
+        if (t >= gap) sum += extra;
     }
-    int base = t ? partial[t-1] : 0;
+    int base = sum - local;
     for (int j = 0; j < width; ++j) {
         int src = t*width+j;
         out->starts[src] = base;
         base += rows[src];
         out->inclusive[src] = base;
     }
-    if (!t) {
-        out->total[0] = partial[31];
-        packed[0] = partial[31] + 1;
+    if (t == 31) {
+        out->total[0] = sum;
+        packed[0] = sum + 1;
     }
     if (t <= kExperts/ep) packed[t+1] = out->experts[t] + 1;
     asc_threadfence();
@@ -90,14 +88,14 @@ void clos_lb_collect(GM_ADDR sym, GM_ADDR gathered, Params p)
     dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(gathered));
     // LB barrier. local() published into the dedicated symmetric histogram.
     aclshmemx_sync_vec_all();
-    for (int s = core; s < p.ep; s += kCores) {
+    const int rows = p.ep / kCores, first = core * rows;
+    for (int i = 0; i < rows; ++i) {
         GlobalTensor<int32_t> remote;
-        remote.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(aclshmem_ptr(sym, s)));
-        DataCopy(row, remote, kExperts);
-        FenceNotify<HardEvent::MTE2_MTE3>();
-        DataCopy(dst[s*kExperts], row, kExperts);
-        FenceNotify<HardEvent::MTE3_MTE2>();
+        remote.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(aclshmem_ptr(sym, first+i)));
+        DataCopy(row[i*kExperts], remote, kExperts);
     }
+    FenceNotify<HardEvent::MTE2_MTE3>();
+    DataCopy(dst[first*kExperts], row, rows*kExperts);
     FenceNotify<HardEvent::MTE3_S>();
 }
 
@@ -139,11 +137,16 @@ void clos_lb_notify(GM_ADDR sym, GM_ADDR work, GM_ADDR host,
         for (int i = 0; i < width; ++i) {
             auto* pub = reinterpret_cast<__gm__ Publication*>(aclshmem_ptr(sym, first+i));
             remote.SetGlobalBuffer(pub->channels + rank*kCores);
-            DataCopy(tile[i*kCores], remote, kCores);
+            DataCopyPad(tile[i*kReceiveStride], remote, DataCopyExtParams{1, kCores*4, 0, 0, 0},
+                        DataCopyPadExtParams<int32_t>{true, 1, 7, 0});
         }
         FenceNotify<HardEvent::MTE2_V>();
-        asc_vf_call<ReceiveVf>(dim3(256), raw, a, first, width);
-        FenceNotify<HardEvent::V_S>();
+        asc_vf_call<ReceiveTotalsVf>(dim3(32), raw, a->incoming + first, width);
+        FenceNotify<HardEvent::V_MTE3>();
+        GlobalTensor<int32_t> recv;
+        recv.SetGlobalBuffer(a->result.recv);
+        DataCopy(recv[first*kCores], tile, DataCopyParams{uint16_t(width), kCores/8, 1, 0});
+        FenceNotify<HardEvent::MTE3_S>();
     }
     SyncAll<true>();
     if (core == 0) {

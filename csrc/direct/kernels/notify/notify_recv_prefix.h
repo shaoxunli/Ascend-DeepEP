@@ -9,19 +9,40 @@ namespace ascend_deepep {
 // Call after Notify's publication collective and after draining earlier UB users.
 // Read only this destination's row from each source's published inclusive table;
 // write exclusive channel starts directly to owned GM (the public handle[2]).
-// input/output are distinct, 32-byte-aligned UB regions with >= channels int32s.
+// input/output are distinct, 32-byte-aligned 64 KiB UB regions.
 __aicore__ inline void GatherRecvChannelPrefixes(
     GM_ADDR workspace, GM_ADDR recv_prefix, uint64_t published_offset_elements, uint32_t rank, uint32_t world,
     uint32_t channels, uint32_t channel_stride, uint32_t core, uint32_t cores, AscendC::LocalTensor<int32_t> input,
     AscendC::LocalTensor<int32_t> output)
 {
+    AscendC::GlobalTensor<int32_t> result;
+    result.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(recv_prefix));
+    const uint32_t rows = world / cores;
+    if (rows && world % cores == 0 && channels >= 8 && channels % 8 == 0 &&
+        uint64_t(rows) * channels <= 16384) {
+        // Exclusive starts are [0, inclusive[0], ..., inclusive[channels-2]].
+        // Each source fills a distinct aligned UB row, with no scalar shift.
+        const uint32_t first = core * rows;
+        const AscendC::DataCopyExtParams prefix{1, (channels - 1) * uint32_t(sizeof(int32_t)), 0, 0, 0};
+        const AscendC::DataCopyPadExtParams<int32_t> left_zero{true, 1, 0, 0};
+        for (uint32_t i = 0; i < rows; ++i) {
+            auto* remote = reinterpret_cast<__gm__ int32_t*>(aclshmem_ptr(workspace, first + i));
+            AscendC::GlobalTensor<int32_t> published;
+            published.SetGlobalBuffer(remote + published_offset_elements + uint64_t(rank) * channel_stride);
+            AscendC::DataCopyPad(input[i * channels], published, prefix, left_zero);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+        AscendC::DataCopy(result[uint64_t(first) * channels], input, rows * channels);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        return;
+    }
     // Adjacent compact rows can share a 32-byte line (e.g. channels=2/6).
     // Give all rows in such a group to one AIV, including the last partial group.
     uint32_t rows_per_group = 1;
     while ((rows_per_group * channels) % 8U != 0)
         rows_per_group *= 2U;
-    AscendC::GlobalTensor<int32_t> result;
-    result.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(recv_prefix));
     const AscendC::DataCopyExtParams copy{1, channels * uint32_t(sizeof(int32_t)), 0, 0, 0};
     for (uint32_t first = core * rows_per_group; first < world; first += cores * rows_per_group) {
         const uint32_t end = first + rows_per_group < world ? first + rows_per_group : world;

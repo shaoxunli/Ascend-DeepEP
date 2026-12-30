@@ -78,6 +78,66 @@ __simt_vf__ __launch_bounds__(128) inline void ReduceNotifyExpertsVf(
     asc_threadfence();
 }
 
+// Each warp owns 32 consecutive source rows of a 32-column snapshot. Read
+// the snapshot twice in UB, but write the two final GM matrices only once.
+__simt_vf__ __launch_bounds__(512) inline void PrefixNotifySegmentsVf(
+    const __ubuf__ int32_t* counts, __ubuf__ int32_t* sums, __gm__ int32_t* prefixes,
+    __gm__ int32_t* published, uint32_t world, uint32_t begin)
+{
+    const uint32_t lane = threadIdx.x;
+    const uint32_t part = lane / 32, column = lane % 32;
+    const uint32_t first = part * 32;
+    int32_t sum = 0;
+#pragma unroll 8
+    for (uint32_t i = 0; i < 32; ++i) sum += counts[(first + i) * 32 + column];
+    sums[lane] = sum;
+    asc_syncthreads();
+    int32_t base = 0;
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i)
+        if (i < part) base += sums[i * 32 + column];
+#pragma unroll 8
+    for (uint32_t i = 0; i < 32; ++i) {
+        base += counts[(first + i) * 32 + column];
+        const uint32_t index = (first + i) * world + begin + column;
+        prefixes[index] = base;
+        published[index] = base;
+    }
+    asc_threadfence();
+}
+
+// Round the number of active experts to a divisor of 16. Inactive lanes
+// contribute zero and still take both joins. Scratch holds 128 + 16 ints.
+__simt_vf__ __launch_bounds__(128) inline void ReduceNotifySegmentsVf(
+    const __ubuf__ int32_t* counts, __ubuf__ int32_t* scratch, __gm__ int32_t* experts,
+    uint32_t world, uint32_t columns, uint32_t stride)
+{
+    const uint32_t t = threadIdx.x;
+    const uint32_t width = columns <= 2 ? 2 : columns <= 4 ? 4 : columns <= 8 ? 8 : 16;
+    const uint32_t col = t % width;
+    int32_t sum = 0;
+    if (col < columns) {
+#pragma unroll 4
+        for (uint32_t row = t / width; row < world; row += 128 / width)
+            sum += counts[row * stride + col];
+    }
+    scratch[t] = sum;
+    asc_syncthreads();
+    if (t < 16) {
+        int32_t group = 0;
+#pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) group += scratch[t + i * 16];
+        scratch[128 + t] = group;
+    }
+    asc_syncthreads();
+    if (t < columns) {
+        int32_t total = 0;
+        for (uint32_t i = t; i < 16; i += width) total += scratch[128 + i];
+        experts[t] = total;
+    }
+    asc_threadfence();
+}
+
 // Pack count+1 into UB so zero remains the host's not-ready value.
 __simt_vf__ __launch_bounds__(128) inline void PackNotifyHostCountsVf(
     const __gm__ int32_t* total, const __gm__ int32_t* experts, __ubuf__ uint32_t* packed,
@@ -396,7 +456,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
     // raw counts until each column tile is snapshotted before overwriting it.
     // Channel values are dead after channel publication/V4 above; reuse that
     // arena for aligned expert rows, never the published channel prefixes.
-    const uint32_t rank_tile = NotifyCountTileWidth(world_size, kMaxVectorTileElems);
+    // At most 16 warps per column tile. Reserve the last AIV for the
+    // independent expert reduction until the existing all-core join.
+    const bool segmented = aligned_rows && world_size >= 64 && world_size <= 512 &&
+                           world_size % 32 == 0 && core_num > world_size / 32;
+    const uint32_t rank_tile = segmented ? 32U : NotifyCountTileWidth(world_size, kMaxVectorTileElems);
     const uint32_t expert_capacity = NotifyCountTileWidth(
         world_size, uint64_t(num_channels) * rank_stride);
     const uint32_t expert_tile = NotifyIntMin(expert_capacity, local_expert_stride);
@@ -408,26 +472,50 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
         const AscendC::DataCopyExtParams ranks_copy(1, world_size * kNotifyInt32Bytes, 0, 0, 0);
         const uint32_t first_experts = NotifyIntMin(expert_tile, num_local_experts);
         const AscendC::DataCopyExtParams first_experts_copy(1, first_experts * kNotifyInt32Bytes, 0, 0, 0);
-        for (uint32_t first = core_idx * rows_per_owner; first < uint32_t(world_size);
-             first += core_num * rows_per_owner) {
-            const uint32_t end = NotifyIntMin(first + rows_per_owner, world_size);
-            for (uint32_t source = first; source < end; ++source) {
-                auto* remote_base = static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, source));
+        const uint32_t batch = world_size / core_num;
+        if (aligned_rows && world_size % core_num == 0 && batch > 0 &&
+            uint64_t(batch) * (rank_stride + expert_tile) <= kMaxVectorTileElems) {
+            // All reads target distinct aligned rows. Preserve the expert
+            // scratch stride, including the padding after a short last row.
+            const uint32_t first = core_idx * batch;
+            const uint32_t rank_elems = batch * rank_stride;
+            const AscendC::DataCopyPadExtParams<int32_t> pad{
+                true, 0, static_cast<uint8_t>(expert_tile - first_experts), 0};
+            for (uint32_t i = 0; i < batch; ++i) {
                 AscendC::GlobalTensor<int32_t> remote;
-                remote.SetGlobalBuffer(remote_base);
-                AscendC::DataCopyPad(temporary_ub, remote[rank_counts_offset], ranks_copy, int32_pad_params);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
-                AscendC::DataCopyPad(rank_prefix_gm[source * world_size], temporary_ub, ranks_copy);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
-                AscendC::DataCopyPad(temporary_ub, remote[expert_counts_offset + rank * num_local_experts],
-                    first_experts_copy, int32_pad_params);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
-                AscendC::DataCopyPad(channel_values_gm[source * expert_tile], temporary_ub, first_experts_copy);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                remote.SetGlobalBuffer(static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, first + i)));
+                AscendC::DataCopy(temporary_ub[i * rank_stride], remote[rank_counts_offset], rank_stride);
+                AscendC::DataCopyPad(temporary_ub[rank_elems + i * expert_tile],
+                    remote[expert_counts_offset + rank * num_local_experts], first_experts_copy, pad);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
+            AscendC::DataCopy(rank_prefix_gm[first * world_size], temporary_ub, rank_elems);
+            AscendC::DataCopy(channel_values_gm[first * expert_tile], temporary_ub[rank_elems], batch * expert_tile);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+        } else {
+            for (uint32_t first = core_idx * rows_per_owner; first < uint32_t(world_size);
+                 first += core_num * rows_per_owner) {
+                const uint32_t end = NotifyIntMin(first + rows_per_owner, world_size);
+                for (uint32_t source = first; source < end; ++source) {
+                    auto* remote_base = static_cast<__gm__ int32_t*>(aclshmem_ptr(shmem_base, source));
+                    AscendC::GlobalTensor<int32_t> remote;
+                    remote.SetGlobalBuffer(remote_base);
+                    AscendC::DataCopyPad(temporary_ub, remote[rank_counts_offset], ranks_copy, int32_pad_params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
+                    AscendC::DataCopyPad(rank_prefix_gm[source * world_size], temporary_ub, ranks_copy);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                    AscendC::DataCopyPad(temporary_ub, remote[expert_counts_offset + rank * num_local_experts],
+                        first_experts_copy, int32_pad_params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID4);
+                    AscendC::DataCopyPad(channel_values_gm[source * expert_tile], temporary_ub, first_experts_copy);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID4);
+                }
             }
         }
         if (notify_probe) probe_sync_begin = AscendC::GetSystemCycle();
@@ -456,10 +544,17 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 }
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
-                asc_vf_call<PrefixNotifyCountsVf>(dim3(128),
-                    reinterpret_cast<__ubuf__ int32_t*>(accumulator_ub.GetPhyAddr()),
-                    reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix),
-                    shmem_base + published_rank_prefix_offset, world_size, begin, columns, stride);
+                auto* snapshot = reinterpret_cast<__ubuf__ int32_t*>(accumulator_ub.GetPhyAddr());
+                auto* matrix = reinterpret_cast<__gm__ int32_t*>(rank_prefix_matrix);
+                auto* published = shmem_base + published_rank_prefix_offset;
+                if (segmented) {
+                    asc_vf_call<PrefixNotifySegmentsVf>(dim3(world_size), snapshot,
+                        reinterpret_cast<__ubuf__ int32_t*>(temporary_ub.GetPhyAddr()), matrix, published,
+                        world_size, begin);
+                } else {
+                    asc_vf_call<PrefixNotifyCountsVf>(
+                        dim3(128), snapshot, matrix, published, world_size, begin, columns, stride);
+                }
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
             }
@@ -502,10 +597,16 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __schedmode__(1) __global__ __aicore__ 
                 AscendC::DataCopyPad(temporary_ub, channel_values_gm, copy, int32_pad_params);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
-                asc_vf_call<ReduceNotifyExpertsVf>(dim3(128),
-                    reinterpret_cast<__ubuf__ int32_t*>(temporary_ub.GetPhyAddr()),
-                    reinterpret_cast<__gm__ int32_t*>(num_recv_tokens_per_expert),
-                    world_size, begin, columns, expert_tile);
+                auto* snapshot = reinterpret_cast<__ubuf__ int32_t*>(temporary_ub.GetPhyAddr());
+                auto* experts = reinterpret_cast<__gm__ int32_t*>(num_recv_tokens_per_expert);
+                if (segmented && columns <= 16) {
+                    asc_vf_call<ReduceNotifySegmentsVf>(dim3(128), snapshot,
+                        reinterpret_cast<__ubuf__ int32_t*>(accumulator_ub.GetPhyAddr()),
+                        experts + begin, world_size, columns, expert_tile);
+                } else {
+                    asc_vf_call<ReduceNotifyExpertsVf>(
+                        dim3(128), snapshot, experts, world_size, begin, columns, expert_tile);
+                }
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
             }
