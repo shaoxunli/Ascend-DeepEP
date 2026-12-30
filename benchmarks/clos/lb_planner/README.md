@@ -1,5 +1,7 @@
 # global_clos 单卡负载均衡 Planner
 
+对比原版 Notify 和负载均衡串联路径，请使用 [统计、规划与 Notify 联合测试](notify/design.md)。该测试还校验物理路由、去重发送列表和连续接收偏移。
+
 从本卡 TopK 开始实测，请使用 [Expert Statistics 与 Planner 串联测试](PIPELINE.md)。运行 `./run.sh --pipeline --ep 64 128 --cases 12 --msprof` 可分别查看触发和未触发两组结果。单卡回放不计跨卡传输。以下命令不加 `--pipeline` 时，仅测已知全组计数的 Planner。
 
 在一张 Ascend 950 上回放全组专家计数。正式 Kernel 使用 1 个 AIV、1 个 32 线程 Warp，运行版本 C 的分组索引、历史候选复用和完整回查。每轮只确定一个主卡与接收卡配对。一次 Kernel 调用从读取 1024 个全局命中数开始，到写回所有接收卡的专家编号和迁移块数结束。
