@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -30,9 +31,9 @@ def inputs(n, width, hot, seed=471):
     return logical
 
 
-def physical_oracle(logical):
+def physical_oracle(logical, tolerance_bp=100):
     counts = np.bincount(logical[logical >= 0], minlength=64)
-    plan = reference(counts.tolist(), 8, 100)
+    plan = reference(counts.tolist(), 8, tolerance_bp)
     result = np.where(logical >= 0, logical + logical // 8, -1)
     used = np.zeros(64, np.int32)
     for dst, expert in enumerate(plan.output[:8]):
@@ -130,6 +131,7 @@ def run(args):
     import torch.distributed as dist
     import torch_npu  # noqa: F401
     from deep_ep.backends.global_clos import ElasticBuffer
+    from deep_ep.backends.direct.elastic import LBPlan
 
     rank = int(os.environ["RANK"])
     n, h, k = args.tokens, args.hidden, args.topk
@@ -155,6 +157,9 @@ def run(args):
     weights = gate(rows, k).npu()
     measurements = []
     saved_batches = {}
+    paths = ["original", "reference", "integrated"]
+    if not args.before_only:
+        paths.append("inline")
     for hot in (False, True):
         logical = inputs(n, k, hot)
         physical, gold = physical_oracle(logical)
@@ -163,15 +168,30 @@ def run(args):
         for expand in (False, True):
             alignment = 128 if expand else 1
             handles = {}
-            for path in ("original", "reference", "integrated"):
+            for path in paths:
                 if rank == 0:
                     print("CHECK", hot, expand, path, flush=True)
                 prepared = None
-                if path != "original":
+                if path in ("reference", "integrated"):
                     prepared = buf.lb_get_redundancy_mapping(router, 64)
                 opts = dict(do_expand=expand, expert_alignment=alignment, topk_weights=weights, num_sms=32)
-                if path == "integrated":
+                if path == "inline":
+                    # Inspect ownership only outside the timing loop. Capture a pointer,
+                    # never a reference to the private plan that could extend its lifetime.
+                    allocated = []
+                    init = LBPlan.__init__
+
+                    def capture(plan, *args):
+                        init(plan, *args)
+                        allocated.append(plan.physical_topk_idx.data_ptr())
+
+                    with patch.object(LBPlan, "__init__", capture):
+                        result = buf.dispatch(x, topk_idx=router, num_experts=64, num_redundant_experts=1, **opts)
+                    assert allocated == [result[3].topk_idx.data_ptr()]
+                    assert allocated[0] != router.data_ptr()
+                elif path == "integrated":
                     result = buf.dispatch(x, lb_plan=prepared, **opts)
+                    assert result[3].topk_idx.data_ptr() != prepared.physical_topk_idx.data_ptr()
                 else:
                     idx = router if path == "original" else prepared.physical_topk_idx
                     result = buf.dispatch(x, topk_idx=idx, num_experts=64 if path == "original" else 72, **opts)
@@ -216,14 +236,29 @@ def run(args):
                 total = ((expect % 5 + 1) * (expect >= 0)).sum(1)
                 check("combine", y, total[:, None].expand(-1, h).bfloat16())
                 check("weight return", gw, torch.where(expect >= 0, gate(rows, k), 0.))
-                if path == "integrated":
+                if path in ("integrated", "inline"):
+                    assert handle.logical_num_experts == 64 and handle.num_experts == 72
+                    assert bool(handle.lb_status[3].item()) == hot
+                    check("handle physical", handle.topk_idx, torch.from_numpy(physical[rank]))
+                    check("handle mapping", handle.redundancy_mapping, torch.tensor(gold.output[:8]))
+                    check("handle quotas", handle.transfer_blocks, torch.tensor(gold.output[8:]))
                     # Ensure the first plan survives a subsequent call with different routes.
                     if hot:
-                        old_handle, old_data, old_y = saved_batches.pop(expand)
+                        old_handle, old_data, old_y, old_idx, old_sig, old_valid = saved_batches.pop((path, expand))
+                        check("prior physical", old_handle.topk_idx, old_idx)
+                        assert old_handle.topk_idx.data_ptr() != handle.topk_idx.data_ptr()
+                        assert not bool(old_handle.lb_status[3].item())
+                        if path == "inline":
+                            replay_x = buf.dispatch(x, handle=old_handle, do_expand=expand)[0]
+                            if args.fp8:
+                                replay_x = replay_x[0]
+                            check("prior cached x", replay_x[:, :8].cpu().bfloat16()[old_valid], old_sig)
                         replay, _, _ = buf.combine(old_data, old_handle, num_sms=32)
                         check("prior microbatch", replay, old_y)
                     else:
-                        saved_batches[expand] = (handle, expert_y, y.cpu())
+                        saved_batches[path, expand] = (
+                            handle, expert_y, y.cpu(), handle.topk_idx.cpu(), recv[:, :8].cpu().bfloat16()[valid], valid
+                        )
                     ref = handles["reference"][0]
                     check("rank prefix", handle._dispatch_layout[0], ref._dispatch_layout[0][:, rank].cpu())
                     for i in (1, 2, 3, 4, 5):
@@ -240,6 +275,24 @@ def run(args):
                             check("cached weights", again[2].cpu()[valid], w[valid])
                 handles[path] = (handle, expert_y, rw)
                 dist.barrier()
+            if not args.before_only:
+                # Settings belong to the fresh call. A cached call must not replan.
+                with unittest.TestCase().assertRaisesRegex(ValueError, "fresh dispatch"):
+                    buf.dispatch(x, handle=handles["inline"][0], do_expand=expand, num_redundant_experts=1)
+                if hot:
+                    tolerant_routes, tolerant_plan = physical_oracle(logical, tolerance_bp=10000)
+                    transient = router.clone()
+                    other = buf.dispatch(
+                        x, topk_idx=transient, num_experts=64, num_redundant_experts=1, load_tolerance=1.0,
+                        async_with_compute_stream=True, **opts,
+                    )
+                    other[-1].current_stream_wait()
+                    transient.fill_(-1)
+                    check("input reuse", other[3].topk_idx, torch.from_numpy(tolerant_routes[rank]))
+                    assert bool(other[3].lb_status[3].item()) == (
+                        tolerant_plan.initial_peak > tolerant_plan.initial_target
+                    )
+                    del other
             check("logical unchanged", router, torch.from_numpy(logical[rank]))
             if rank == 0:
                 print("PASS", hot, expand, "replicas", gold.cut, "peak", gold.initial_peak, gold.peak, flush=True)
@@ -252,18 +305,21 @@ def run(args):
                     return buf.combine(data, saved, topk_weights=gate_out, num_sms=32)
                 if path == "original":
                     return buf.dispatch(x, topk_idx=router, num_experts=64, **opts)
+                if path == "inline":
+                    return buf.dispatch(x, topk_idx=router, num_experts=64, num_redundant_experts=1, **opts)
                 plan = buf.lb_get_redundancy_mapping(router, 64)
                 if path == "reference":
                     return buf.dispatch(x, topk_idx=plan.physical_topk_idx, num_experts=72, **opts)
                 return buf.dispatch(x, lb_plan=plan, **opts)
 
             for op in ("dispatch", "combine"):
-                paths = list(handles)
+                assert list(handles) == paths
                 for path in paths:
                     for _ in range(args.warmup):
                         invoke(path, op)
                 for sample in range(args.samples):
-                    for path in paths[sample % 3:] + paths[:sample % 3]:
+                    shift = sample % len(paths)
+                    for path in paths[shift:] + paths[:shift]:
                         a = torch.npu.Event(enable_timing=True)
                         b = torch.npu.Event(enable_timing=True)
                         torch.npu.synchronize()
@@ -296,5 +352,6 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--fp8", action="store_true")
+    parser.add_argument("--before-only", action="store_true", help="run the original three paths on an older LB wheel")
     parser.add_argument("--output", default="ep8")
     run(parser.parse_args())
